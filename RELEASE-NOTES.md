@@ -1,5 +1,21 @@
 # QUASAR — история выпусков
 
+## 6.18.1.1
+
+- Show the system credential store checkbox when creating a vault as well as when opening one. Selecting it on first use saves the master password after the vault is created.
+- Place the checkbox next to the master password fields so it remains easy to find when key file fields are also shown.
+
+## 6.18.1-1.fc45
+
+- Added opt-in master password storage in GNOME Keyring. QUASAR checks for a saved password before showing the unlock dialog and falls back to manual entry when it cannot unlock the vault.
+- Show the system credential store checkbox below the password fields when creating or opening a vault. Vaults protected by key files still require a valid key file.
+- Added a setting to save or remove the master password from GNOME Keyring while the vault is open.
+
+## 6.18.0.1
+
+- Added opt-in master password storage in Windows Credential Manager. QUASAR tries the saved password before showing the unlock dialog and falls back to manual entry if the password is missing or outdated.
+- Added a setting to save or remove the master password from Windows Credential Manager. Vaults protected by key files still require a valid key file.
+
 ## 6.17.6.1
 
 - Improved modal and auto-sized dialog sizing so unexpected initial compositor resizes or small content overflows do not disable automatic height or clip action buttons.

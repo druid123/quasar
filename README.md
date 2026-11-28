@@ -67,7 +67,7 @@ A cross-platform SSH client with a dual-pane file manager and built-in RDP and V
 Yes. The terminal and SFTP share one authenticated session, and SFTP transfers can resume.
 
 **Where are passwords stored?**  
-In local password storage, not in the connection profile. A master password unlocks them for the current run.
+Connection passwords are stored in an encrypted local vault. You can opt in to save its master password in Windows Credential Manager or GNOME Keyring for future unlocks. Vaults protected by key files still require a valid key file.
 
 **Will the AI type commands by itself?**  
 Only after you allow the assistant for that session, and risky commands still wait for confirmation.
