@@ -1,16 +1,32 @@
 # QUASAR — история выпусков
 
+## 6.18.1-1.fc45
+
+- Added opt-in master password storage in GNOME Keyring. QUASAR checks for a saved password before showing the unlock dialog and falls back to manual entry when it cannot unlock the vault.
+- Show the system credential store checkbox below the password fields when creating or opening a vault. Vaults protected by key files still require a valid key file.
+- Added a setting to save or remove the master password from GNOME Keyring while the vault is open.
+
+## 6.18.1.1
+
+- Show the system credential store checkbox when creating a vault as well as when opening one. Selecting it on first use saves the master password after the vault is created.
+- Place the checkbox next to the master password fields so it remains easy to find when key file fields are also shown.
+
+## 6.18.0.1
+
+- Added opt-in master password storage in Windows Credential Manager. QUASAR tries the saved password before showing the unlock dialog and falls back to manual entry if the password is missing or outdated.
+- Added a setting to save or remove the master password from Windows Credential Manager. Vaults protected by key files still require a valid key file.
+
+## 6.17.6.1
+
+- Improved modal and auto-sized dialog sizing so unexpected initial compositor resizes or small content overflows do not disable automatic height or clip action buttons.
+- Synchronized with Fedora `6.17.6-1.fc45` from the same source tree.
+
 ## 6.17.6-1.fc45
 
 - Fixed GNOME Wayland client-side decoration (CSD) frame synchronization for child windows so reopened windows preserve their exact saved inner size instead of shrinking by the frame border size.
 - Fixed modal dialog auto-height and bottom action button clipping on GNOME Wayland (including `Restore tabs` and confirmation dialogs), with `xdg_toplevel` parent attachment and `xdg_dialog_v1` modality.
 - Improved update monitoring reliability: failed startup or periodic checks retry with short exponential backoff, re-check immediately when proxy credentials or route settings change, use GitHub API `ETag` (`304 Not Modified`) caching, and parse release entries individually.
 - Ordinary windows restore their saved size; modal confirmations block other QUASAR windows until dismissed; single-click selects and double-click opens saved SSH connections.
-
-## 6.17.6.1
-
-- Improved modal and auto-sized dialog sizing so unexpected initial compositor resizes or small content overflows do not disable automatic height or clip action buttons.
-- Synchronized with Fedora `6.17.6-1.fc45` from the same source tree.
 
 ## 6.17.5.1
 
