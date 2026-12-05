@@ -1,222 +1,200 @@
-QUASAR
-ЛИЦЕНЗИОННОЕ СОГЛАШЕНИЕ
-Редакция от 16 ноября 2026 года
+                                 Apache License
+                           Version 2.0, January 2004
+                        http://www.apache.org/licenses/
 
-Создатели и лицензиары: Andrey Filatov, Egor Filatov.
-Обозначение проекта: qzartec.
-Copyright © 2026 Andrey Filatov, Egor Filatov.
-Все права на самостоятельно созданные компоненты приложения сохранены.
+   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
 
-1. ПРЕДМЕТ И ПРИНЯТИЕ УСЛОВИЙ
+   1. Definitions.
 
-Настоящее соглашение определяет условия использования и распространения
-QUASAR (далее — Программа). Оно относится к собственным компонентам
-Программы; для сторонних компонентов действуют положения раздела 9.
+      "License" shall mean the terms and conditions for use, reproduction,
+      and distribution as defined by Sections 1 through 9 of this document.
 
-До установки или запуска ознакомьтесь с настоящим соглашением. Установка,
-запуск либо распространение Программы после предоставления возможности
-ознакомиться с соглашением означает принятие его условий. Если вы действуете
-от имени организации, вы подтверждаете полномочия принять эти условия от её
-имени. Если вы не согласны, не устанавливайте, не используйте и не
-распространяйте Программу на условиях настоящего соглашения.
+      "Licensor" shall mean the copyright owner or entity authorized by
+      the copyright owner that is granting the License.
 
-2. БЕСПЛАТНОЕ ИСПОЛЬЗОВАНИЕ
+      "Legal Entity" shall mean the union of the acting entity and all
+      other entities that control, are controlled by, or are under common
+      control with that entity. For the purposes of this definition,
+      "control" means (i) the power, direct or indirect, to cause the
+      direction or management of such entity, whether by contract or
+      otherwise, or (ii) ownership of fifty percent (50%) or more of the
+      outstanding shares, or (iii) beneficial ownership of such entity.
 
-Лицензиары безвозмездно предоставляют любому физическому лицу, индивидуальному
-предпринимателю или юридическому лицу простую (неисключительную) лицензию
-на установку, хранение, запуск и использование Программы по её назначению,
-а также на изготовление необходимых для этого и резервных копий.
+      "You" (or "Your") shall mean an individual or Legal Entity
+      exercising permissions granted by this License.
 
-Разрешены личное, учебное, профессиональное, внутреннее корпоративное
-и коммерческое использование, в том числе при оказании услуг третьим лицам.
-Количество пользователей, устройств и экземпляров не ограничивается.
-Лицензия действует во всём мире в течение срока действия исключительного
-права на соответствующую версию Программы при соблюдении данного соглашения.
-Плата, роялти, регистрация у лицензиаров и отдельное согласование такого
-использования не требуются. Расходы на связь и сторонние услуги оплачиваются
-по условиям их поставщиков.
+      "Source" form shall mean the preferred form for making modifications,
+      including but not limited to software source code, documentation
+      source, and configuration files.
 
-3. РАСПРОСТРАНЕНИЕ
+      "Object" form shall mean any form resulting from mechanical
+      transformation or translation of a Source form, including but
+      not limited to compiled object code, generated documentation,
+      and conversions to other media types.
 
-Разрешается копировать, передавать и размещать для скачивания неизменённый
-полный дистрибутив Программы, в том числе в составе коммерческой поставки.
-Необходимо сохранять настоящее соглашение, уведомления об авторстве,
-сторонние лицензии, атрибуции и обязательные сторонние исходные материалы.
-Каждый получатель получает разрешение на использование непосредственно
-от лицензиаров на условиях настоящего соглашения.
+      "Work" shall mean the work of authorship, whether in Source or
+      Object form, made available under the License, as indicated by a
+      copyright notice that is included in or attached to the work
+      (an example is provided in the Appendix below).
 
-Нельзя выдавать изменённую сборку за официальную, удалять или подменять
-уведомления о правах, а также обещать от имени лицензиаров гарантии,
-поддержку, одобрение или иные обязательства без их отдельного согласия.
-Само распространение Программы не делает распространителя представителем
-лицензиаров. Условия сторонних компонентов сохраняются согласно разделу 9.
+      "Derivative Works" shall mean any work, whether in Source or Object
+      form, that is based on (or derived from) the Work and for which the
+      editorial revisions, annotations, elaborations, or other modifications
+      represent, as a whole, an original work of authorship. For the purposes
+      of this License, Derivative Works shall not include works that remain
+      separable from, or merely link (or bind by name) to the interfaces of,
+      the Work and Derivative Works thereof.
 
-4. СОХРАНЕНИЕ ПРАВ И ЗАКРЫТЫЙ ИСХОДНЫЙ КОД
+      "Contribution" shall mean any work of authorship, including
+      the original version of the Work and any modifications or additions
+      to that Work or Derivative Works thereof, that is intentionally
+      submitted to Licensor for inclusion in the Work by the copyright owner
+      or by an individual or Legal Entity authorized to submit on behalf of
+      the copyright owner. For the purposes of this definition, "submitted"
+      means any form of electronic, verbal, or written communication sent
+      to the Licensor or its representatives, including but not limited to
+      communication on electronic mailing lists, source code control systems,
+      and issue tracking systems that are managed by, or on behalf of, the
+      Licensor for the purpose of discussing and improving the Work, but
+      excluding communication that is conspicuously marked or otherwise
+      designated in writing by the copyright owner as "Not a Contribution."
 
-Программа предоставляется по лицензии, а не путём отчуждения исключительного
-права. Авторские, исключительные и иные интеллектуальные права на собственные
-компоненты Программы не передаются. Предоставляются только прямо указанные
-в настоящем соглашении разрешения. Иные права сохраняются за их обладателями.
+      "Contributor" shall mean Licensor and any individual or Legal Entity
+      on behalf of whom a Contribution has been received by Licensor and
+      subsequently incorporated into the Work.
 
-Собственный исходный код Программы не предоставляется. Настоящее соглашение
-не предоставляет права требовать его раскрытия, изменять или создавать
-производные версии собственных компонентов, извлекать их код для повторного
-использования, декомпилировать, дизассемблировать или иным способом
-восстанавливать их исходный код. Эти ограничения не применяются в случаях
-и пределах, в которых соответствующее право предоставлено обязательными
-нормами применимого закона или лицензией стороннего компонента.
+   2. Grant of Copyright License. Subject to the terms and conditions of
+      this License, each Contributor hereby grants to You a perpetual,
+      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+      copyright license to reproduce, prepare Derivative Works of,
+      publicly display, publicly perform, sublicense, and distribute the
+      Work and such Derivative Works in Source or Object form.
 
-Использование предусмотренных интерфейсом настроек, тем, макросов,
-пользовательских сценариев и конфигураций допускается. Права на данные
-и материалы пользователя этим соглашением лицензиарам не передаются.
-Разрешение пользоваться Программой не предоставляет самостоятельной лицензии
-на названия, логотипы и другие обозначения, кроме их воспроизведения в составе
-неизменённого дистрибутива и правомерного указания названия Программы.
+   3. Grant of Patent License. Subject to the terms and conditions of
+      this License, each Contributor hereby grants to You a perpetual,
+      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+      (except as stated in this section) patent license to make, have made,
+      use, offer to sell, sell, import, and otherwise transfer the Work,
+      where such license applies only to those patent claims licensable
+      by such Contributor that are necessarily infringed by their
+      Contribution(s) alone or by combination of their Contribution(s)
+      with the Work to which such Contribution(s) was submitted. If You
+      institute patent litigation against any entity (including a
+      cross-claim or counterclaim in a lawsuit) alleging that the Work
+      or a Contribution incorporated within the Work constitutes direct
+      or contributory patent infringement, then any patent licenses
+      granted to You under this License for that Work shall terminate
+      as of the date such litigation is filed.
 
-5. АЛЬФА-ВЕРСИЯ. ОТСУТСТВИЕ ГАРАНТИЙ И ОБЯЗАТЕЛЬСТВ
+   4. Redistribution. You may reproduce and distribute copies of the
+      Work or Derivative Works thereof in any medium, with or without
+      modifications, and in Source or Object form, provided that You
+      meet the following conditions:
 
-ПРОГРАММА ЯВЛЯЕТСЯ АЛЬФА-ВЕРСИЕЙ И ПРЕДОСТАВЛЯЕТСЯ БЕСПЛАТНО «КАК ЕСТЬ»
-И «ПО МЕРЕ ДОСТУПНОСТИ», СО ВСЕМИ ВОЗМОЖНЫМИ НЕДОСТАТКАМИ.
+      (a) You must give any other recipients of the Work or
+          Derivative Works a copy of this License; and
 
-В максимально допустимой применимым законом степени лицензиары не дают
-прямых, подразумеваемых или иных гарантий, включая гарантии пригодности
-для определённой цели, качества, безопасности, отсутствия ошибок,
-совместимости, точности результатов и ненарушения прав третьих лиц.
-Не гарантируются сохранность данных, непрерывность работы, доступность
-функций, подключений и внешних сервисов, устранение уязвимостей и ошибок.
+      (b) You must cause any modified files to carry prominent notices
+          stating that You changed the files; and
 
-У лицензиаров нет обязательства предоставлять сопровождение, консультации,
-исправления, обновления, новые версии или сохранять совместимость.
-Будущие версии могут изменяться или перестать выпускаться. Это само по себе
-не отменяет предоставленное право использования уже полученной версии.
-Описание функций, переписка и рекомендации не создают дополнительных гарантий,
-если отдельное обязательство прямо не принято лицензиарами в письменной форме.
+      (c) You must retain, in the Source form of any Derivative Works
+          that You distribute, all copyright, patent, trademark, and
+          attribution notices from the Source form of the Work,
+          excluding those notices that do not pertain to any part of
+          the Derivative Works; and
 
-6. РИСК И ОТВЕТСТВЕННОСТЬ ПОЛЬЗОВАТЕЛЯ
+      (d) If the Work includes a "NOTICE" text file as part of its
+          distribution, then any Derivative Works that You distribute must
+          include a readable copy of the attribution notices contained
+          within such NOTICE file, excluding those notices that do not
+          pertain to any part of the Derivative Works, in at least one
+          of the following places: within a NOTICE text file distributed
+          as part of the Derivative Works; within the Source form or
+          documentation, if provided along with the Derivative Works; or,
+          within a display generated by the Derivative Works, if and
+          wherever such third-party notices normally appear. The contents
+          of the NOTICE file are for informational purposes only and
+          do not modify the License. You may add Your own attribution
+          notices within Derivative Works that You distribute, alongside
+          or as an addendum to the NOTICE text from the Work, provided
+          that such additional attribution notices cannot be construed
+          as modifying the License.
 
-Пользователь самостоятельно определяет пригодность Программы для своих задач,
-проверяет результаты её работы, создаёт резервные копии и обеспечивает
-восстановление данных. Альфа-версию не следует использовать как единственное
-средство управления критически важными системами или обеспечения безопасности.
+      You may add Your own copyright statement to Your modifications and
+      may provide additional or different license terms and conditions
+      for use, reproduction, or distribution of Your modifications, or
+      for any such Derivative Works as a whole, provided Your use,
+      reproduction, and distribution of the Work otherwise complies with
+      the conditions stated in this License.
 
-Подключение к серверам, передача и удаление файлов, выполнение команд, макросов,
-сетевых проверок и иных операций могут привести к изменению конфигурации,
-потере данных, отказу сервисов, раскрытию сведений и финансовым потерям.
-Пользователь самостоятельно проверяет адрес назначения, права доступа,
-команды и последствия действий. Он отвечает за законность доступа к системам,
-наличие необходимых разрешений и соблюдение прав третьих лиц.
+   5. Submission of Contributions. Unless You explicitly state otherwise,
+      any Contribution intentionally submitted for inclusion in the Work
+      by You to the Licensor shall be under the terms and conditions of
+      this License, without any additional terms or conditions.
+      Notwithstanding the above, nothing herein shall supersede or modify
+      the terms of any separate license agreement you may have executed
+      with Licensor regarding such Contributions.
 
-7. ИСКУССТВЕННЫЙ ИНТЕЛЛЕКТ, ДАННЫЕ И УДАЛЁННЫЕ СЕРВИСЫ
+   6. Trademarks. This License does not grant permission to use the trade
+      names, trademarks, service marks, or product names of the Licensor,
+      except as required for reasonable and customary use in describing the
+      origin of the Work and reproducing the content of the NOTICE file.
 
-Подключение ИИ и выбор провайдера, модели, адреса сервиса и передаваемого
-контекста осуществляются по решению пользователя. Внешний ИИ-сервис не является
-услугой лицензиаров. Его условия, оплата, хранение запросов, обучение на данных,
-конфиденциальность и обработка сведений определяются соответствующим
-поставщиком. Локальный адрес сервиса сам по себе не гарантирует, что сведения
-не будут далее переданы внешнему провайдеру.
+   7. Disclaimer of Warranty. Unless required by applicable law or
+      agreed to in writing, Licensor provides the Work (and each
+      Contributor provides its Contributions) on an "AS IS" BASIS,
+      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
+      implied, including, without limitation, any warranties or conditions
+      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
+      PARTICULAR PURPOSE. You are solely responsible for determining the
+      appropriateness of using or redistributing the Work and assume any
+      risks associated with Your exercise of permissions under this License.
 
-Контекст, переданный ИИ, может содержать команды и вывод терминала, историю
-взаимодействия, имена и адреса серверов, пути и имена файлов, конфигурацию,
-сведения об инфраструктуре и иные данные, доступные в разрешённом контексте.
-Команды, выполненные в сеансе по предложению ИИ, могут получить дополнительные
-сведения с сервера; последующая передача их вывода может раскрыть эти сведения
-провайдеру. Само подключение ИИ не предоставляет ему неограниченного доступа
-к серверу: фактический доступ зависит от разрешений сеанса, переданного
-контекста и выполненных действий.
+   8. Limitation of Liability. In no event and under no legal theory,
+      whether in tort (including negligence), contract, or otherwise,
+      unless required by applicable law (such as deliberate and grossly
+      negligent acts) or agreed to in writing, shall any Contributor be
+      liable to You for damages, including any direct, indirect, special,
+      incidental, or consequential damages of any character arising as a
+      result of this License or out of the use or inability to use the
+      Work (including but not limited to damages for loss of goodwill,
+      work stoppage, computer failure or malfunction, or any and all
+      other commercial damages or losses), even if such Contributor
+      has been advised of the possibility of such damages.
 
-Перед включением ИИ, отправкой сообщения или контекста и подтверждением
-команды пользователь обязан проверить допустимость доступа и передачи данных,
-получить необходимые разрешения владельца сервера, работодателя, клиента
-и других обладателей прав, а также соблюдать требования о персональных данных,
-коммерческой тайне и иной охраняемой информации. Не передавайте пароли,
-закрытые ключи, токены, персональные данные и конфиденциальные материалы,
-на раскрытие которых у вас нет законного основания и необходимых разрешений.
+   9. Accepting Warranty or Additional Liability. While redistributing
+      the Work or Derivative Works thereof, You may choose to offer,
+      and charge a fee for, acceptance of support, warranty, or indemnity
+      obligations and/or other liability obligations and/or rights consistent
+      with this License. However, in accepting such obligations, You may act
+      only on Your own behalf and on Your sole responsibility, and not
+      on behalf of any other Contributor, and only if You agree to indemnify,
+      defend, and hold harmless each Contributor for any liability
+      incurred by, or claims asserted against, such Contributor by reason
+      of your accepting any such warranty or additional liability.
 
-Программная фильтрация и маскирование не гарантируют распознавание всех
-секретов и чувствительных сведений. Пользователь не должен полагаться на них
-как на единственное средство предотвращения утечки. Получатель данных может
-обрабатывать и хранить их за пределами страны пользователя в соответствии
-со своими условиями. Удаление локальной истории не означает удаления уже
-переданных данных у провайдера.
+   END OF TERMS AND CONDITIONS
 
-Ответы ИИ могут быть ошибочными, неполными, вымышленными, небезопасными или
-содержать команды с разрушительными последствиями. Вывод сервера и файлы
-могут содержать инструкции, направленные на введение ИИ в заблуждение.
-Ответ ИИ не является указанием или гарантией лицензиаров. Пользователь
-самостоятельно проверяет каждую команду и принимает решение о её выполнении;
-при включении автоматического режима он принимает риски разрешённых им
-автоматических действий и должен ограничить права сеанса.
+   APPENDIX: How to apply the Apache License to your work.
 
-В максимально допустимой законом степени риск выбора ИИ-сервиса, раскрытия
-данных, получения им сведений с сервера, использования ответов и выполнения
-предложенных действий несёт пользователь. Лицензиары не отвечают за такие
-последствия, действия и бездействие провайдеров, утечку, хранение, дальнейшее
-использование или распространение переданных данных, а также начисленные
-сторонним сервисом платежи. Применяются ограничения ответственности раздела 8.
+      To apply the Apache License to your work, attach the following
+      boilerplate notice, with the fields enclosed by brackets "[]"
+      replaced with your own identifying information. (Don't include
+      the brackets!)  The text should be enclosed in the appropriate
+      comment syntax for the file. We also recommend that you include a
+      file named "LICENSE" or "LICENSE.txt" in the same directory as the
+      same level as the file containing the copyright notice.
 
-Иные онлайн-функции также могут передавать сведения сторонним сервисам:
-онлайн-карта — запросы картографических тайлов и сетевой адрес клиента;
-геолокация — проверяемые публичные IP-адреса. Их использование регулируется
-условиями соответствующих поставщиков. Бесплатность Программы не означает
-бесплатность, неограниченность или гарантированную доступность внешних услуг.
+   Copyright 2026 Andrey Filatov, Egor Filatov
 
-8. ОГРАНИЧЕНИЕ ОТВЕТСТВЕННОСТИ
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not use this file except in compliance with the License.
+   You may obtain a copy of the License at
 
-В МАКСИМАЛЬНО ДОПУСТИМОЙ ПРИМЕНИМЫМ ЗАКОНОМ СТЕПЕНИ ЛИЦЕНЗИАРЫ НЕ НЕСУТ
-ОТВЕТСТВЕННОСТИ ЗА КАКИЕ-ЛИБО УБЫТКИ, УЩЕРБ ИЛИ ИНЫЕ НЕГАТИВНЫЕ ПОСЛЕДСТВИЯ
-ИСПОЛЬЗОВАНИЯ, РАСПРОСТРАНЕНИЯ ИЛИ НЕВОЗМОЖНОСТИ ИСПОЛЬЗОВАНИЯ ПРОГРАММЫ.
+       http://www.apache.org/licenses/LICENSE-2.0
 
-Это включает прямой и косвенный ущерб, случайные и последующие убытки,
-упущенную выгоду, утрату доходов, данных, конфиденциальности и деловой репутации,
-простой, повреждение или компрометацию оборудования и информационных систем,
-расходы на восстановление, услуги третьих лиц, претензии и требования третьих
-лиц. Исключение действует независимо от основания требования, в том числе
-по договору или вследствие причинения вреда, даже если о возможности таких
-последствий сообщалось заранее.
-
-Если применимый закон допускает ограничение, но не полное исключение
-ответственности, совокупная ответственность обоих лицензиаров по всем
-требованиям, связанным с Программой, ограничивается суммой 1000 (одна тысяча)
-рублей; если обязательные нормы требуют большего размера, применяется
-минимальный размер, установленный такими нормами.
-Ничто в соглашении не исключает и не ограничивает ответственность, которую
-закон запрещает исключать или ограничивать, включая ответственность
-за умышленное нарушение обязательства и иной вред в случаях, предусмотренных
-обязательными нормами. Обязательные права пользователя сохраняются.
-
-9. СТОРОННИЕ КОМПОНЕНТЫ
-
-Библиотеки, шрифты, данные, грамматики подсветки и другие сторонние материалы
-сохраняют собственные лицензии и уведомления об авторских правах.
-Их условия приведены в THIRD-PARTY-NOTICES.txt, каталоге licenses/ и прилагаемых
-исходных материалах sources/. Состав компонентов указан в sbom.cdx.json.
-Обязательные исходники соответствующих сторонних компонентов поставляются
-в sources/; это не означает предоставления собственного исходного кода
-Программы.
-
-Настоящее соглашение не изменяет сторонние лицензии и не ограничивает
-предоставленные ими права, в том числе права на использование, копирование,
-изменение, распространение, получение соответствующих исходников и допустимое
-исследование компонентов. При противоречии применяются условия лицензии
-соответствующего стороннего компонента в отношении этого компонента.
-Ограничения разделов 3 и 4 не отменяют такие права.
-
-Лицензия Программы не предоставляет прав на сторонние API, модели ИИ,
-подписки, удалённые системы, операционные системы или отдельно установленные
-программы. Пользователь самостоятельно получает необходимые права доступа.
-
-10. ПРЕКРАЩЕНИЕ И ПРОЧИЕ УСЛОВИЯ
-
-Пользователь может прекратить использование в любое время. При нарушении
-условий соглашения лицензиары вправе требовать прекращения неправомерного
-использования и применять предусмотренные законом способы защиты.
-Права на сторонние компоненты прекращаются только по правилам их лицензий.
-
-К соглашению применяется право Российской Федерации с сохранением действия
-обязательных норм и гарантий, которые подлежат применению независимо от выбора
-права. Подсудность определяется применимым законом. Недействительность
-отдельного положения не отменяет остальные положения; спорное положение
-применяется в пределах, разрешённых законом.
-
-Новая редакция соглашения сама по себе не изменяет условия уже полученной
-версии. Изменение условий этой версии требует надлежащего согласования.
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.
