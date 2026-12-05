@@ -9,6 +9,7 @@
 Built for speed and transparency — no Electron, no account, no subscription, and no telemetry.
 
 [![License](https://img.shields.io/badge/License-Apache--2.0-2ea043?style=flat-square)](LICENSE)
+[![CI](https://github.com/druid123/quasar/actions/workflows/ci.yml/badge.svg)](https://github.com/druid123/quasar/actions/workflows/ci.yml)
 [![Latest Release](https://img.shields.io/github/v/release/druid123/quasar?style=flat-square&color=f0883e)](https://github.com/druid123/quasar/releases)
 [![Platforms](https://img.shields.io/badge/Platforms-Windows%20x64%20%7C%20Linux%20x86__64-1f6feb?style=flat-square)](https://github.com/druid123/quasar/releases)
 [![Built with Rust](https://img.shields.io/badge/Built%20with-Rust-dea584?style=flat-square)](Cargo.toml)
@@ -17,7 +18,7 @@ Built for speed and transparency — no Electron, no account, no subscription, a
 
 <br />
 
-<img src="docs/images/social-preview.png" alt="QUASAR Terminal Overview — SSH, SFTP, RDP, VNC, Dual-Pane File Manager, and Network Tools" width="900" />
+<img src="docs/images/quasar-demo.gif" alt="QUASAR Terminal live walkthrough — SSH/SFTP Explorer, Dual-Pane File Manager, Code Editor, AI Assistant, and Network Tools" width="900" />
 
 </div>
 
@@ -32,6 +33,38 @@ It combines a fast SSH terminal emulator, integrated SFTP file browser, RDP and 
 - **Native Rust performance:** instant startup, event-driven UI rendering, and near-zero CPU/GPU load while idle.
 - **Free for personal and commercial use:** licensed under **Apache-2.0** with unlimited saved sessions, no cloud lock-in, and no usage tracking.
 - **Security-first design:** offline encrypted credential vault backed by OS-native key storage (Windows DPAPI / Credential Manager and Linux Secret Service), plus an optional AI terminal assistant that is completely disabled by default.
+
+---
+
+## Screenshots
+
+<p align="center">
+  <img src="docs/images/01-workspace-map.png" alt="QUASAR Terminal workspace and interactive server map" width="860" /><br />
+  <sub><b>Workspace &amp; Server Map</b> — saved connections grouped by environment with interactive server topology.</sub>
+</p>
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/02-ssh-explorer-ai.png" alt="SSH Terminal, SFTP Explorer, and Opt-in AI Assistant" /><br />
+      <sub><b>SSH Terminal + SFTP Explorer + Opt-in AI</b></sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/03-file-manager.png" alt="Dual-Pane Cross-Protocol File Manager" /><br />
+      <sub><b>Dual-Pane Cross-Protocol File Manager</b></sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/04-code-editor.png" alt="Code Editor with Syntax Highlighting and Floating Find/Replace" /><br />
+      <sub><b>Code Editor &amp; Floating Find/Replace</b></sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/05-network-ping.png" alt="Multi-Host Ping Monitor with RTT Charts" /><br />
+      <sub><b>Multi-Host Ping Monitor &amp; RTT Charts</b></sub>
+    </td>
+  </tr>
+</table>
 
 ---
 

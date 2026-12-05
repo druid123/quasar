@@ -1,5 +1,19 @@
 # QUASAR Terminal — Release Notes
 
+## 6.27.2.1
+
+- Switched QUASAR Terminal licensing to Apache License 2.0 with mandatory `NOTICE` attribution.
+- Renamed the Linux package and binary to `quasar-terminal` with seamless upgrade compatibility from `codebase-terminal`.
+- Persisted the WebView2 HTTP tile cache across online map sessions (`cache/network-webview`) instead of discarding a temporary cache directory on close.
+- Synchronized with Fedora `6.27.2-1.fc45` from the same source tree.
+
+## 6.27.2-1.fc45
+
+- Switched QUASAR Terminal licensing to Apache License 2.0 with mandatory `NOTICE` attribution.
+- Renamed the Linux package and binary to `quasar-terminal` (with `Provides`/`Obsoletes` for `codebase-terminal` to upgrade existing installations seamlessly).
+- Persisted the WebView2 HTTP tile cache across online map sessions (`cache/network-webview`).
+- Synchronized with Windows `6.27.2.1` from the same source tree.
+
 ## 6.27.1.1
 
 - Added event-driven UI wakeup (`WakeSender` / `WakeSyncSender`) for all SSH/local terminal PTY output and SFTP/FTP worker events so incoming data repaints immediately with zero polling delay while allowing the idle main loop to drop down to a 1 Hz housekeeping fallback (near-0% idle GPU/CPU usage when no transfer, macro, RDP session, or visible QUASAR animation is active).

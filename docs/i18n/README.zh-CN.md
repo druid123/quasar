@@ -10,7 +10,31 @@
 
 [English](../../README.md) | [Deutsch](README.de.md) | [Español](README.es.md) | [Français](README.fr.md) | **简体中文** | [Русский](README.ru.md)
 
+<br />
+
+<img src="../../docs/images/quasar-demo.gif" alt="QUASAR Terminal 演示" width="900" />
+
 </div>
+
+---
+
+## 界面截图
+
+<p align="center">
+  <img src="../../docs/images/01-workspace-map.png" alt="工作空间与服务器拓扑图" width="860" /><br />
+  <sub><b>工作空间与服务器拓扑图</b> — 按环境分组的已保存连接与交互式拓扑。</sub>
+</p>
+
+<table>
+  <tr>
+    <td align="center" width="50%"><img src="../../docs/images/02-ssh-explorer-ai.png" alt="SSH 终端、SFTP 浏览器与可选 AI 助手" /><br /><sub><b>SSH 终端 + SFTP 浏览器 + 可选 AI 助手</b></sub></td>
+    <td align="center" width="50%"><img src="../../docs/images/03-file-manager.png" alt="双栏跨协议文件管理器" /><br /><sub><b>双栏跨协议文件管理器</b></sub></td>
+  </tr>
+  <tr>
+    <td align="center" width="50%"><img src="../../docs/images/04-code-editor.png" alt="内置代码编辑器与查找替换" /><br /><sub><b>代码编辑器与查找/替换</b></sub></td>
+    <td align="center" width="50%"><img src="../../docs/images/05-network-ping.png" alt="多主机 Ping 监控与 RTT 图表" /><br /><sub><b>多主机 Ping 监控与 RTT 图表</b></sub></td>
+  </tr>
+</table>
 
 ---
 

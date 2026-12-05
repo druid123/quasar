@@ -10,7 +10,31 @@ Gratuit et open source pour un usage personnel et professionnel — sans Electro
 
 [English](../../README.md) | [Deutsch](README.de.md) | [Español](README.es.md) | **Français** | [简体中文](README.zh-CN.md) | [Русский](README.ru.md)
 
+<br />
+
+<img src="../../docs/images/quasar-demo.gif" alt="Démonstration de QUASAR Terminal" width="900" />
+
 </div>
+
+---
+
+## Captures d'écran
+
+<p align="center">
+  <img src="../../docs/images/01-workspace-map.png" alt="Espace de travail et carte des serveurs" width="860" /><br />
+  <sub><b>Espace de travail et carte des serveurs</b> — connexions enregistrées avec topologie interactive.</sub>
+</p>
+
+<table>
+  <tr>
+    <td align="center" width="50%"><img src="../../docs/images/02-ssh-explorer-ai.png" alt="Terminal SSH, Explorateur SFTP et Assistant IA" /><br /><sub><b>Terminal SSH + Explorateur SFTP + IA optionnelle</b></sub></td>
+    <td align="center" width="50%"><img src="../../docs/images/03-file-manager.png" alt="Gestionnaire de fichiers à double panneau" /><br /><sub><b>Gestionnaire de fichiers à double panneau</b></sub></td>
+  </tr>
+  <tr>
+    <td align="center" width="50%"><img src="../../docs/images/04-code-editor.png" alt="Éditeur de code et Rechercher/Remplacer" /><br /><sub><b>Éditeur de code et Rechercher/Remplacer</b></sub></td>
+    <td align="center" width="50%"><img src="../../docs/images/05-network-ping.png" alt="Moniteur Ping multi-hôtes" /><br /><sub><b>Moniteur Ping multi-hôtes et graphiques RTT</b></sub></td>
+  </tr>
+</table>
 
 ---
 

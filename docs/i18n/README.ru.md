@@ -10,7 +10,31 @@
 
 [English](../../README.md) | [Deutsch](README.de.md) | [Español](README.es.md) | [Français](README.fr.md) | [简体中文](README.zh-CN.md) | **Русский**
 
+<br />
+
+<img src="../../docs/images/quasar-demo.gif" alt="Демонстрация QUASAR Terminal" width="900" />
+
 </div>
+
+---
+
+## Скриншоты
+
+<p align="center">
+  <img src="../../docs/images/01-workspace-map.png" alt="Рабочее пространство и карта серверов" width="860" /><br />
+  <sub><b>Рабочее пространство и карта серверов</b> — сохранённые подключения по группам и интерактивная топология.</sub>
+</p>
+
+<table>
+  <tr>
+    <td align="center" width="50%"><img src="../../docs/images/02-ssh-explorer-ai.png" alt="SSH-терминал, SFTP Explorer и ИИ-помощник" /><br /><sub><b>SSH-терминал + SFTP Explorer + ИИ-помощник</b></sub></td>
+    <td align="center" width="50%"><img src="../../docs/images/03-file-manager.png" alt="Двухпанельный файловый менеджер" /><br /><sub><b>Двухпанельный файловый менеджер</b></sub></td>
+  </tr>
+  <tr>
+    <td align="center" width="50%"><img src="../../docs/images/04-code-editor.png" alt="Редактор кода с поиском и заменой" /><br /><sub><b>Редактор кода и Поиск/Замена</b></sub></td>
+    <td align="center" width="50%"><img src="../../docs/images/05-network-ping.png" alt="Многохостовый Ping-монитор с графиком RTT" /><br /><sub><b>Ping-монитор и графики RTT</b></sub></td>
+  </tr>
+</table>
 
 ---
 

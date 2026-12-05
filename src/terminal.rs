@@ -386,6 +386,7 @@ impl Terminal {
     pub fn ssh_authenticated(&self) -> bool {
         self.ssh_authenticated && !self.ended
     }
+    
 
     pub fn has_visible_output(&self) -> bool {
         self.has_visible_output
@@ -1033,7 +1034,7 @@ impl Terminal {
         }
     }
 
-    fn process_text(&mut self, text: &str) {
+    pub(crate) fn process_text(&mut self, text: &str) {
         if !text.is_empty() {
             self.revision = self.revision.wrapping_add(1);
         }

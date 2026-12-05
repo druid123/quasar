@@ -10,7 +10,31 @@ Kostenlos und Open Source für Privatpersonen und Unternehmen — kein Electron,
 
 [English](../../README.md) | **Deutsch** | [Español](README.es.md) | [Français](README.fr.md) | [简体中文](README.zh-CN.md) | [Русский](README.ru.md)
 
+<br />
+
+<img src="../../docs/images/quasar-demo.gif" alt="QUASAR Terminal Demo" width="900" />
+
 </div>
+
+---
+
+## Screenshots
+
+<p align="center">
+  <img src="../../docs/images/01-workspace-map.png" alt="QUASAR Terminal Arbeitsbereich und Serverkarte" width="860" /><br />
+  <sub><b>Arbeitsbereich &amp; Serverkarte</b> — gespeicherte Verbindungen mit interaktiver Topologie.</sub>
+</p>
+
+<table>
+  <tr>
+    <td align="center" width="50%"><img src="../../docs/images/02-ssh-explorer-ai.png" alt="SSH-Terminal, SFTP Explorer und KI-Assistent" /><br /><sub><b>SSH-Terminal + SFTP Explorer + KI-Assistent</b></sub></td>
+    <td align="center" width="50%"><img src="../../docs/images/03-file-manager.png" alt="Zweifenster-Dateimanager" /><br /><sub><b>Zweifenster-Dateimanager</b></sub></td>
+  </tr>
+  <tr>
+    <td align="center" width="50%"><img src="../../docs/images/04-code-editor.png" alt="Code-Editor mit Suchen und Ersetzen" /><br /><sub><b>Code-Editor &amp; Suchen/Ersetzen</b></sub></td>
+    <td align="center" width="50%"><img src="../../docs/images/05-network-ping.png" alt="Multi-Host-Ping-Monitor" /><br /><sub><b>Multi-Host-Ping-Monitor &amp; RTT-Diagramme</b></sub></td>
+  </tr>
+</table>
 
 ---
 
