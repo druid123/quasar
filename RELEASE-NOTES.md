@@ -1,5 +1,17 @@
 # QUASAR — история выпусков
 
+## 6.25.2.1
+
+- Organized the Text Editor Find-Replace bubble into three clean rows (Row 1: Find input, Paste from clipboard, Previous/Next buttons, and right-aligned Close button; Row 2: Case, Whole word, and Regex checkboxes; Row 3: Replace input, Replace, and Replace All buttons) and rendered directional match counts on active `↑`/`↓` buttons in slightly larger black text for maximum readability.
+- Removed the misplaced "Close find and replace" item from the connection tab right-click context menu.
+- Synchronized with Fedora `6.25.2-1.fc45` from the same source tree.
+
+## 6.25.2-1.fc45
+
+- Organized the Text Editor Find-Replace bubble into three clean rows (Row 1: Find input, Paste from clipboard, Previous/Next buttons, and right-aligned Close button; Row 2: Case, Whole word, and Regex checkboxes; Row 3: Replace input, Replace, and Replace All buttons) and rendered directional match counts on active `↑`/`↓` buttons in slightly larger black text for maximum readability.
+- Removed the misplaced "Close find and replace" item from the connection tab right-click context menu.
+- Synchronized with Windows `6.25.2.1` from the same source tree.
+
 ## 6.25.1.1
 
 - Persisted pinned connection tabs across clean application shutdown (`pinned-tabs.json`) and automatically restored them immediately on startup.
