@@ -543,10 +543,11 @@ impl<'a> Client<'a> {
 
     fn passive(&mut self) -> Result<TcpStream> {
         let peer = self.control.get_ref().socket().peer_addr()?;
+        let uses_proxy = crate::network_proxy::connection_uses_proxy(&self.host);
         let reply = self.command("EPSV", None)?;
         let port = if reply.code == 229 {
             epsv_port(&reply.line)?
-        } else if matches!(peer.ip(), IpAddr::V4(_))
+        } else if allow_pasv_fallback(&self.host, peer.ip(), uses_proxy)
             && matches!(reply.code, 500 | 501 | 502 | 504 | 522)
         {
             let reply = self.command("PASV", None)?.require(&[227])?;
@@ -557,7 +558,7 @@ impl<'a> Client<'a> {
         if port == 0 {
             bail!(crate::file_ops::LocalizedFileError("msg.e3ef2c498b1cd4f0"));
         }
-        let destination = if crate::network_proxy::connection_uses_proxy(&self.host) {
+        let destination = if uses_proxy {
             self.host.clone()
         } else {
             peer.ip().to_string()
@@ -645,11 +646,10 @@ impl<'a> Client<'a> {
                                 .get_ref()
                                 .socket()
                                 .set_read_timeout(Some(Duration::from_millis(500)));
-                            match self.reply() {
-                                Ok(second) if matches!(second.code, 225 | 226 | 250) => true,
-                                Err(_) => true,
-                                _ => false,
-                            }
+                            matches!(
+                                self.reply(),
+                                Ok(second) if matches!(second.code, 225 | 226 | 250)
+                            )
                         }
                         _ => false,
                     }
@@ -708,7 +708,15 @@ impl<'a> Client<'a> {
             sockets.data = Some(socket.try_clone()?);
         }
         let mut data = match &self.tls {
-            Some(tls) => tls.connect(socket)?,
+            Some(tls) => match tls.connect(socket) {
+                Ok(stream) => stream,
+                Err(error) => {
+                    if !self.stop.load(Ordering::Relaxed) {
+                        self.abort_transfer();
+                    }
+                    return Err(error);
+                }
+            },
             None => Stream::Plain(socket),
         };
         match work(&mut data) {
@@ -1084,14 +1092,10 @@ impl<'a> Client<'a> {
         send: &Sender<Event>,
     ) -> Result<()> {
         anyhow::ensure!(overwrite, crate::file_ops::LocalizedFileError("msg.d815ab723d838080"));
-        let metadata = fs::symlink_metadata(local)?;
-        if !metadata.is_file() || crate::sftp::local_link(&metadata) {
-            bail!(crate::file_ops::LocalizedFileError("msg.2fdbce7f4fe0b3c2"));
-        }
         validate_name(remote)?;
-        let local = fs::canonicalize(local)?;
-        let mut source = File::open(&local)?;
+        let mut source = open_local_readonly_nofollow(local)?;
         let stamp = stage::local_stamp(&source.metadata()?);
+        let local = fs::canonicalize(local)?;
         let slot = self.transfer_slot("ftp-upload", remote, &local)?;
         let previous = slot.load()?;
         let (part, offset) = if let Some(previous) = previous.filter(|_| resume) {
@@ -1392,7 +1396,39 @@ pub fn validate_arg(value: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn validate_name(name: &str) -> Result<()> {
+pub fn allow_pasv_fallback(host: &str, peer_ip: IpAddr, uses_proxy: bool) -> bool {
+    if uses_proxy {
+        host.trim()
+            .trim_matches(['[', ']'])
+            .parse::<std::net::Ipv6Addr>()
+            .is_err()
+    } else {
+        matches!(peer_ip, IpAddr::V4(_))
+    }
+}
+
+fn open_local_readonly_nofollow(path: &std::path::Path) -> Result<File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || crate::sftp::local_link(&metadata) {
+        bail!(crate::file_ops::LocalizedFileError("msg.2fdbce7f4fe0b3c2"));
+    }
+    Ok(file)
+}
+
+pub(crate) fn validate_name(name: &str) -> Result<()> {
     validate_arg(name)?;
     if name.is_empty() || matches!(name, "." | "..") || name.contains(['/', '\\']) {
         bail!(crate::file_ops::LocalizedFileError("msg.ee65b0be8b83e028"));
@@ -1513,11 +1549,30 @@ fn parse_unix_list_line(line: &str) -> Option<Result<Option<Entry>>> {
         *slot = &rest[..end];
         rest = &rest[end..];
     }
-    let name_raw = rest.strip_prefix(' ').unwrap_or(rest.trim_start_matches([' ', '\t']));
+    let size = if matches!(kind, b'b' | b'c') && fields[4].ends_with(',') {
+        let major = fields[4].strip_suffix(',')?;
+        if major.parse::<u64>().is_err() || fields[5].parse::<u64>().is_err() {
+            return None;
+        }
+        rest = rest.trim_start_matches([' ', '\t']);
+        let end = rest.find([' ', '\t'])?;
+        rest = &rest[end..];
+        None
+    } else if matches!(kind, b'b' | b'c') && fields[4].contains(',') {
+        let (major, minor) = fields[4].split_once(',')?;
+        if major.parse::<u64>().is_err() || minor.parse::<u64>().is_err() {
+            return None;
+        }
+        None
+    } else {
+        Some(fields[4].parse::<u64>().ok()?)
+    };
+    let name_raw = rest
+        .strip_prefix(' ')
+        .unwrap_or(rest.trim_start_matches([' ', '\t']));
     if name_raw.is_empty() {
         return None;
     }
-    let size = fields[4].parse::<u64>().ok()?;
     let name = if kind == b'l' {
         name_raw.split_once(" -> ").map(|(left, _)| left).unwrap_or(name_raw)
     } else {
@@ -1531,7 +1586,7 @@ fn parse_unix_list_line(line: &str) -> Option<Result<Option<Entry>>> {
     }
     let (directory, entry_size) = match kind {
         b'd' => (Some(true), None),
-        b'-' => (Some(false), Some(size)),
+        b'-' => (Some(false), size),
         _ => (None, None),
     };
     Some(Ok(Some(Entry {
@@ -1698,6 +1753,8 @@ fn verify_prefix(
     }
     Ok(())
 }
+
+
 
 
 

@@ -5,10 +5,11 @@ mod imp {
     use std::sync::atomic::{AtomicU8, Ordering};
     use std::sync::Mutex;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        SendInput, INPUT, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
-        KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-        MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
-        MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT,
+        MapVirtualKeyW, SendInput, INPUT, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+        KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC,
+        MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
+        MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+        MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
@@ -55,7 +56,29 @@ mod imp {
         send(input)
     }
 
+    fn is_extended_vk(vk: u16) -> bool {
+        matches!(
+            vk,
+            0x21..=0x28
+                | 0x2C..=0x2E
+                | 0x5B..=0x5D
+                | 0x5F
+                | 0x6F
+                | 0x90
+                | 0xA3
+                | 0xA5
+                | 0xA6..=0xB7
+        )
+    }
+
+    fn scan_code(vk: u16) -> u16 {
+        (unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC) } & 0xFFFF) as u16
+    }
+
     pub fn key(vk: u16, down: bool) -> bool {
+        if !(1..=0xFE).contains(&vk) {
+            return false;
+        }
         let mut keys = KEYS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -74,7 +97,12 @@ mod imp {
         {
             return false;
         }
-        if !keyboard(vk, 0, if down { 0 } else { KEYEVENTF_KEYUP }) {
+        let mut flags = if down { 0 } else { KEYEVENTF_KEYUP };
+        if is_extended_vk(vk) {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        let scan = scan_code(vk);
+        if !keyboard(vk, scan, flags) {
             return false;
         }
         if down {
@@ -184,6 +212,8 @@ mod imp {
         }
     }
     
+
+    
 }
 
 #[cfg(not(windows))]
@@ -202,6 +232,7 @@ mod imp {
     }
     pub fn release_all() {}
 }
+
 
 pub use imp::{key, pointer, release_all, screen_pointer, text};
 

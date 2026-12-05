@@ -90,6 +90,7 @@ impl Settings {
         }
         match server.child.try_wait() {
             Ok(Some(status)) => {
+                server.reaped = true;
                 if !server.ready || !status.success() {
                     self.error = ServerFeedback::Failure(server.failure(status.to_string()));
                 }
@@ -156,7 +157,7 @@ impl Settings {
                         (!cfg!(windows) || sshd_program().is_file())
                             && self.address.parse::<SocketAddr>().is_ok()
                             && !self.account.trim().is_empty()
-                            && (self.password || PublicKey::from_openssh(self.key.trim()).is_ok()),
+                            && (self.password || sanitize_authorized_key(&self.key).is_ok()),
                         egui::Button::new(crate::i18n::text("msg.05047b6fdc98b1bb")),
                     )
                     .clicked()
@@ -212,6 +213,7 @@ impl Settings {
 
 struct Server {
     child: Child,
+    reaped: bool,
     #[cfg(windows)]
     _process_tree: crate::process_tree::ProcessTree,
     log: PathBuf,
@@ -221,6 +223,28 @@ struct Server {
     fingerprint: String,
     ready: bool,
     connected: bool,
+}
+
+fn sanitize_authorized_key(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    ensure!(
+        !trimmed.is_empty(),
+        crate::server_text::Text("msg.428916e3e4fc894a")
+    );
+    ensure!(
+        !trimmed.chars().any(char::is_control),
+        crate::server_text::Text("msg.868a88895321eb02")
+    );
+    let parsed = PublicKey::from_openssh(trimmed)
+        .map_err(|_| anyhow::anyhow!(crate::server_text::Text("msg.868a88895321eb02")))?;
+    let canonical = PublicKey::new(parsed.key_data().clone(), "")
+        .to_openssh()
+        .map_err(|_| anyhow::anyhow!(crate::server_text::Text("msg.868a88895321eb02")))?;
+    ensure!(
+        !canonical.contains(['\r', '\n']) && !canonical.chars().any(char::is_control),
+        crate::server_text::Text("msg.868a88895321eb02")
+    );
+    Ok(canonical)
 }
 
 impl Server {
@@ -280,15 +304,9 @@ impl Server {
         let authorized_option = if password {
             String::from("none")
         } else {
-            let trimmed = key.trim();
-            ensure!(
-                !trimmed.is_empty(),
-                crate::server_text::Text("msg.428916e3e4fc894a")
-            );
-            let key = PublicKey::from_openssh(trimmed)
-                .map_err(|_| anyhow::anyhow!(crate::server_text::Text("msg.868a88895321eb02")))?;
+            let canonical = sanitize_authorized_key(key)?;
             let mut file = create_private_key_file(&authorized)?;
-            file.write_all(format!("{}\n", key.to_openssh()?).as_bytes())?;
+            file.write_all(format!("{canonical}\n").as_bytes())?;
             file.sync_all()?;
             config_path(&authorized)?
         };
@@ -343,6 +361,21 @@ impl Server {
         {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
+            #[cfg(target_os = "linux")]
+            {
+                let parent_pid = unsafe { libc::getpid() };
+                unsafe {
+                    command.pre_exec(move || {
+                        if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        if libc::getppid() != parent_pid {
+                            libc::_exit(1);
+                        }
+                        Ok(())
+                    });
+                }
+            }
         }
         let mut child = command
             .spawn()
@@ -359,6 +392,7 @@ impl Server {
         let started = Instant::now();
         Ok(Self {
             child,
+            reaped: false,
             #[cfg(windows)]
             _process_tree: process_tree,
             log,
@@ -391,12 +425,20 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
+        if self.reaped {
+            return;
+        }
+        if let Ok(Some(_)) = self.child.try_wait() {
+            self.reaped = true;
+            return;
+        }
         #[cfg(unix)]
         unsafe {
             libc::kill(-(self.child.id() as i32), libc::SIGKILL);
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
+        self.reaped = true;
     }
 }
 
@@ -558,6 +600,11 @@ pub(crate) fn private_factor_temporary(directory: &Path) -> std::io::Result<temp
     #[cfg(not(windows))]
     let create = create_private_key_file;
     tempfile::Builder::new().prefix(".batat-factor-").make_in(directory, create)
+}
+
+#[cfg(windows)]
+pub(crate) fn protect_directory(path: &Path) -> std::io::Result<()> {
+    private_key_windows::protect_directory(path)
 }
 
 #[cfg(windows)]
@@ -1031,6 +1078,8 @@ fn host_key_at(path: &Path) -> Result<(PathBuf, String)> {
 fn host_key() -> Result<(PathBuf, String)> {
     host_key_at(&crate::storage::path("ssh-server-ed25519")?)
 }
+
+
 
 
 

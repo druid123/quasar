@@ -585,6 +585,10 @@ impl Browser {
         }
     }
 
+    fn can_load_more(&self) -> bool {
+        !self.loading && self.picker.is_none()
+    }
+
     fn start_transfer(
         &mut self,
         kind: TransferKind,
@@ -1196,7 +1200,7 @@ impl Browser {
         } else if let Some(token) = self.next.clone() {
             if ui
                 .add_enabled(
-                    !self.loading,
+                    self.can_load_more(),
                     egui::Button::new(crate::i18n::text("msg.a137dd0ef761bcd1")),
                 )
                 .clicked()

@@ -129,6 +129,62 @@ impl Drop for Server {
     }
 }
 
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(900);
+
+fn write_body_limited(
+    socket: &mut impl Write,
+    reader: &mut impl Read,
+    stop: &AtomicBool,
+    transfer_deadline: Instant,
+) -> io::Result<()> {
+    let mut block = [0u8; 64 * 1024];
+    while !stop.load(Ordering::Relaxed) {
+        if Instant::now() >= transfer_deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "HTTP body transfer deadline exceeded",
+            ));
+        }
+        let count = reader.read(&mut block)?;
+        if count == 0 {
+            break;
+        }
+        let mut written = 0;
+        while written < count {
+            if stop.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            if Instant::now() >= transfer_deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "HTTP body transfer deadline exceeded",
+                ));
+            }
+            match socket.write(&block[written..count]) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "failed to write HTTP response body",
+                    ));
+                }
+                Ok(n) => written += n,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(())
+}
+
 fn serve(mut socket: TcpStream, root: &Dir, stop: &AtomicBool) -> Result<()> {
     socket.set_nonblocking(false)?;
     socket.set_read_timeout(Some(Duration::from_secs(2)))?;
@@ -219,14 +275,8 @@ fn serve(mut socket: TcpStream, root: &Dir, stop: &AtomicBool) -> Result<()> {
         )?;
         if !head {
             let mut body = Read::take(&mut file, info.len());
-            let mut block = [0; 64 * 1024];
-            while !stop.load(Ordering::Relaxed) {
-                let count = body.read(&mut block)?;
-                if count == 0 {
-                    break;
-                }
-                socket.write_all(&block[..count])?;
-            }
+            let transfer_deadline = Instant::now() + TRANSFER_TIMEOUT;
+            write_body_limited(&mut socket, &mut body, stop, transfer_deadline)?;
         }
     } else {
         return error(&mut socket, "403 Forbidden", head);

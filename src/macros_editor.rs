@@ -35,6 +35,7 @@ impl Manager {
             .show(ctx, |ui| self.full_editor_content(ui, terminal, remote));
         if !open {
             self.visible = false;
+            self.sidebar.rename = None;
         }
     }
 
@@ -126,6 +127,7 @@ impl Manager {
         let mut edit = None;
         let mut remove = None;
         let mut run = None;
+        let startup_available = self.available_for_startup();
         egui::ScrollArea::vertical()
             .id_salt("macro-library-rows")
             .auto_shrink([false, true])
@@ -173,19 +175,16 @@ impl Manager {
                                     if rename_response.clicked() {
                                         rename = Some(item.id);
                                     }
-                                    if let Some((id, name, _)) = &mut self.sidebar.rename {
-                                        if *id == item.id {
+                                    if let Some(rename_state) = &mut self.sidebar.rename {
+                                        if rename_state.id == item.id {
                                             let response = ui.add_sized(
                                                 [ui.available_width(), crate::ui_widgets::CONTROL],
-                                                egui::TextEdit::singleline(name)
+                                                egui::TextEdit::singleline(&mut rename_state.name)
                                                     .id_salt(("macro-inline-name", item.id)),
                                             );
-                                            let focus = response.id.with("rename-focus");
-                                            if !ui.data(|d| {
-                                                d.get_temp::<bool>(focus).unwrap_or(false)
-                                            }) {
+                                            if rename_state.focus_pending {
+                                                rename_state.focus_pending = false;
                                                 response.request_focus();
-                                                ui.data_mut(|d| d.insert_temp(focus, true));
                                                 let mut state = egui::TextEdit::load_state(
                                                     ui.ctx(),
                                                     response.id,
@@ -194,7 +193,7 @@ impl Manager {
                                                 state.cursor.set_char_range(Some(
                                                     egui::text::CCursorRange::one(
                                                         egui::text::CCursor::new(
-                                                            name.chars().count(),
+                                                            rename_state.name.chars().count(),
                                                         ),
                                                     ),
                                                 ));
@@ -210,9 +209,6 @@ impl Manager {
                                             cancel_rename |= (response.has_focus()
                                                 || response.lost_focus())
                                                 && ui.input(|i| i.key_pressed(egui::Key::Escape));
-                                            if commit_rename || cancel_rename {
-                                                ui.data_mut(|d| d.remove::<bool>(focus));
-                                            }
                                             return;
                                         }
                                     }
@@ -254,10 +250,11 @@ impl Manager {
                                             },
                                         );
                                     }
+                                    
                                     if response.clicked() {
                                         self.selected = Some(item.id);
                                     }
-                                    if response.double_clicked() {
+                                    if response.double_clicked() && startup_available {
                                         run = Some(item.id);
                                     }
                                 },
@@ -271,17 +268,17 @@ impl Manager {
         }
         let result = (|| -> Result<()> {
             if commit_rename {
-                if let Some((id, name, _)) = self.sidebar.rename.clone() {
+                if let Some(rename_state) = self.sidebar.rename.clone() {
                     anyhow::ensure!(
-                        !name.trim().is_empty(),
+                        !rename_state.name.trim().is_empty(),
                         crate::i18n::text("msg.15bc5d6c5a57e8c9")
                     );
                     let mut updated = self.library.clone();
                     let item = updated
                         .iter_mut()
-                        .find(|m| m.id == id)
+                        .find(|m| m.id == rename_state.id)
                         .context(super::MacroPhrase("msg.c87968d8e699507b"))?;
-                    item.name = name.trim().into();
+                    item.name = rename_state.name.trim().into();
                     self.sidebar_commit(updated)?;
                     self.sidebar.rename = None;
                 }
@@ -326,7 +323,12 @@ impl Manager {
                     bail!(super::MacroPhrase("msg.1c6e259dd7a9c260"));
                 }
                 if let Some(item) = self.library.iter().find(|item| item.id == id) {
-                    self.sidebar.rename = Some((id, item.name.clone(), item.folder.clone()));
+                    self.sidebar.rename = Some(super::sidebar::InlineRename {
+                        id,
+                        name: item.name.clone(),
+                        folder: item.folder.clone(),
+                        focus_pending: true,
+                    });
                 }
             }
             if let Some(id) = edit {

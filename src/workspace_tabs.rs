@@ -34,6 +34,7 @@ struct UnsavedShutdown {
 }
 fn normalize(mut snapshot: Snapshot) -> Snapshot {
     snapshot.tabs.truncate(LIMIT);
+    snapshot.tab_meta.truncate(snapshot.tabs.len());
     snapshot.selected = snapshot
         .selected
         .filter(|index| *index < snapshot.tabs.len());
@@ -106,11 +107,13 @@ impl Split {
 }
 
 pub fn save_pinned(snapshot: &Snapshot) {
-    let _ = crate::storage::save(PINNED_FILE_NAME, snapshot);
+    let normalized = normalize(snapshot.clone());
+    let _ = crate::storage::save(PINNED_FILE_NAME, &normalized);
 }
 
 pub fn load_pinned() -> Option<Snapshot> {
     let snapshot: Snapshot = crate::storage::load(PINNED_FILE_NAME).ok()?;
+    let snapshot = normalize(snapshot);
     (!snapshot.tabs.is_empty()).then_some(snapshot)
 }
 
@@ -191,9 +194,66 @@ impl Drop for SnapshotWriter {
     }
 }
 
+struct PinnedWriter {
+    send: std::sync::mpsc::Sender<Snapshot>,
+    receive: std::sync::mpsc::Receiver<Result<(), String>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+impl PinnedWriter {
+    fn start() -> Result<Self> {
+        let destination = crate::storage::path(PINNED_FILE_NAME)?;
+        Self::start_with(move |snapshot| {
+            let bytes =
+                serde_json::to_vec_pretty(snapshot).map_err(|error| format!("{error:#}"))?;
+            crate::storage::write_atomic(&destination, &bytes, false, || Ok(()))
+                .map_err(|error| format!("{error:#}"))
+        })
+    }
+    fn start_with(save: impl Fn(&Snapshot) -> Result<(), String> + Send + 'static) -> Result<Self> {
+        let (send, requests) = std::sync::mpsc::channel::<Snapshot>();
+        let (results, receive) = std::sync::mpsc::channel();
+        let worker = std::thread::Builder::new()
+            .name("pinned-tabs-save".into())
+            .spawn(move || {
+                while let Ok(mut snapshot) = requests.recv() {
+                    while let Ok(newer) = requests.try_recv() {
+                        snapshot = newer;
+                    }
+                    if results.send(save(&snapshot)).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            send,
+            receive,
+            worker: Some(worker),
+        })
+    }
+    fn poll_error(&mut self) -> Option<String> {
+        let mut last_err = None;
+        while let Ok(result) = self.receive.try_recv() {
+            if let Err(err) = result {
+                last_err = Some(err);
+            }
+        }
+        last_err
+    }
+}
+impl Drop for PinnedWriter {
+    fn drop(&mut self) {
+        let (replacement, _) = std::sync::mpsc::channel();
+        drop(std::mem::replace(&mut self.send, replacement));
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Manager {
     writer: Option<SnapshotWriter>,
+    pinned_writer: Option<PinnedWriter>,
     pub visible: bool,
     lock: Option<File>,
     secondary_instance: bool,
@@ -212,6 +272,48 @@ pub struct Manager {
 impl Manager {
     pub fn has_pending_restore(&self) -> bool {
         self.previous.is_some()
+    }
+
+    pub fn is_secondary_instance(&self) -> bool {
+        self.secondary_instance
+    }
+
+    pub fn save_pinned_tabs(&mut self, snapshot: Snapshot) {
+        let snapshot = normalize(snapshot);
+        if self.pinned_writer.is_none() {
+            match PinnedWriter::start() {
+                Ok(writer) => self.pinned_writer = Some(writer),
+                Err(error) => {
+                    self.error = format!("{error:#}");
+                    return;
+                }
+            }
+        }
+        if let Some(writer) = &self.pinned_writer {
+            if let Err(error) = writer.send.send(snapshot) {
+                self.error = error.to_string();
+                self.pinned_writer = None;
+            }
+        }
+    }
+
+    pub fn poll_pinned_error(&mut self) -> Option<String> {
+        let error = self.pinned_writer.as_mut()?.poll_error()?;
+        self.error = error.clone();
+        Some(error)
+    }
+
+    pub fn flush_pinned(&mut self) {
+        if let Some(mut writer) = self.pinned_writer.take() {
+            let (replacement, _) = std::sync::mpsc::channel();
+            drop(std::mem::replace(&mut writer.send, replacement));
+            if let Some(worker) = writer.worker.take() {
+                let _ = worker.join();
+            }
+            if let Some(error) = writer.poll_error() {
+                self.error = error;
+            }
+        }
     }
 
     

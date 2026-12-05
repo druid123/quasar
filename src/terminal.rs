@@ -372,6 +372,12 @@ impl Terminal {
         self.ssh_directory = Some(crate::terminal_directory::Directory::new(profile));
     }
 
+    pub fn set_ssh_session_nonce(&mut self, nonce: String) {
+        if let Some(directory) = &mut self.ssh_directory {
+            directory.set_session_nonce(nonce);
+        }
+    }
+
     pub fn ssh_options(&self) -> Option<&crate::ssh_options::Options> {
         self.ssh_directory
             .as_ref()
@@ -386,7 +392,13 @@ impl Terminal {
     pub fn ssh_authenticated(&self) -> bool {
         self.ssh_authenticated && !self.ended
     }
-    
+    fn sanitize_bracketed_paste(text: &str) -> String {
+    text.chars()
+        .filter(|&ch| ch != '\x1b' && !matches!(ch, '\u{0080}'..='\u{009F}'))
+        .collect()
+}
+
+
 
     pub fn has_visible_output(&self) -> bool {
         self.has_visible_output
@@ -733,6 +745,10 @@ impl Terminal {
         if !self.ended {
             return;
         }
+        if self.reboot_reconnecting {
+            self.quiet_close = false;
+            return;
+        }
         let reboot_active = self
             .reboot_requested
             .is_some_and(|started| started.elapsed().as_secs() < 180)
@@ -820,6 +836,9 @@ impl Terminal {
                             }
                         }
                     }
+                }
+                Ok(Event::ShellNonce(nonce)) => {
+                    self.set_ssh_session_nonce(nonce);
                 }
                 Ok(Event::Data(bytes)) => {
                     self.unread_output |= !bytes.is_empty();
@@ -1112,11 +1131,9 @@ impl Terminal {
             anyhow::bail!(crate::i18n::text("msg.37f955cdda74bc71"));
         }
         self.input_revision = self.input_revision.wrapping_add(1);
-        let before = self.ai_screen_fingerprint();
         let encoded = self.codec.encode(bytes)?;
         self.io.write(&encoded)?;
         self.track_exit_input(bytes);
-        self.input_pending = Some(before);
         self.parser.screen_mut().set_scrollback(0);
         self.selection = None;
         self.input_pending = Some(self.ai_screen_fingerprint());
@@ -1155,7 +1172,8 @@ impl Terminal {
         }
         let bracketed = self.parser.screen().bracketed_paste();
         let bytes = if bracketed {
-            format!("\x1b[200~{text}\x1b[201~").into_bytes()
+            let sanitized = sanitize_bracketed_paste(text);
+            format!("\x1b[200~{sanitized}\x1b[201~").into_bytes()
         } else {
             text.as_bytes().to_vec()
         };
@@ -1375,13 +1393,18 @@ impl Terminal {
             .search
             .show(ui, &mut self.parser, actual, self.revision)
         {
-            self.selection = Some(crate::terminal_selection::HistorySelection::new(
+            let mut selection = crate::terminal_selection::HistorySelection::new(
                 self.parser.screen(),
-                first,
-                last,
+                (0, 0),
+                (0, 0),
                 false,
-            ));
-            self.search_scroll_request = Some((first, last));
+            );
+            selection.anchor = first;
+            selection.end = last;
+            self.selection = Some(selection);
+            self.search_scroll_request = selection
+                .visible(self.parser.screen())
+                .map(|visible| (visible.anchor, visible.end));
         }
     }
 
@@ -1519,6 +1542,12 @@ pub fn apply_local_home(command: &mut CommandBuilder, explicit_directory: bool) 
         }
     }
     Ok(())
+}
+
+fn sanitize_bracketed_paste(text: &str) -> String {
+    text.chars()
+        .filter(|&ch| ch != '\x1b' && !matches!(ch, '\u{0080}'..='\u{009F}'))
+        .collect()
 }
 
 

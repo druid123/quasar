@@ -63,13 +63,7 @@ pub(crate) fn parse(value: &str) -> Result<Vec<Session>> {
             .context(crate::i18n::text("msg.3216afe1dbdb73e0"))?;
         let config = crate::ssh_config::lookup(host);
         let host = config.hostname.unwrap_or_else(|| host.to_owned());
-        if host.is_empty()
-            || host.chars().any(|c| {
-                c.is_control() || c.is_whitespace() || matches!(c, '@' | '/' | '\\' | '[' | ']')
-            })
-        {
-            bail!(crate::i18n::text("msg.a592d99ec269816e"));
-        }
+        validate_resolved_jump_host(&host)?;
         let user = explicit_user
             .or(config.user)
             .or_else(|| {
@@ -383,8 +377,20 @@ fn relay_channel(
         }
     }
     if diagnostics && !stop.load(Ordering::Relaxed) {
-        let status = channel.exit_status()?;
-        if status != 0 {
+        let status = wait_channel_exit_status(
+            stop,
+            Instant::now() + Duration::from_secs(5),
+            &mut channel,
+            |channel| match channel.wait_close() {
+                Ok(()) => WaitCloseStep::Closed,
+                Err(error) if error.code() == ssh2::ErrorCode::Session(-37) => {
+                    WaitCloseStep::WouldBlock
+                }
+                Err(error) => WaitCloseStep::Failed(error.into()),
+            },
+            |channel| Ok(channel.exit_status()?),
+        )?;
+        if let Some(status) = status.filter(|&code| code != 0) {
             let bytes: Vec<u8> = error_tail.into_iter().collect();
             bail!(crate::tr_format!(
                 "msg.5f7a3795700fa1c4",
@@ -394,6 +400,50 @@ fn relay_channel(
         }
     }
     Ok(())
+}
+
+fn validate_resolved_jump_host(host: &str) -> Result<()> {
+    if host.is_empty()
+        || host.starts_with('-')
+        || host.chars().any(|c| {
+            c.is_control() || c.is_whitespace() || matches!(c, '@' | '/' | '\\' | '[' | ']')
+        })
+    {
+        bail!(crate::i18n::text("msg.a592d99ec269816e"));
+    }
+    Ok(())
+}
+
+enum WaitCloseStep {
+    Closed,
+    WouldBlock,
+    Failed(anyhow::Error),
+}
+
+fn wait_channel_exit_status<T>(
+    stop: &AtomicBool,
+    deadline: Instant,
+    state: &mut T,
+    mut wait_close: impl FnMut(&mut T) -> WaitCloseStep,
+    exit_status: impl FnOnce(&mut T) -> Result<i32>,
+) -> Result<Option<i32>> {
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        match wait_close(state) {
+            WaitCloseStep::Closed => break,
+            WaitCloseStep::WouldBlock => thread::sleep(Duration::from_millis(2)),
+            WaitCloseStep::Failed(error) => return Err(error),
+        }
+    }
+    if stop.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    Ok(Some(exit_status(state)?))
 }
 
 

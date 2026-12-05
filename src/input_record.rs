@@ -23,8 +23,9 @@ mod imp {
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW,
-        GetWindowThreadProcessId, PostThreadMessageW, SetWindowsHookExW, TranslateMessage,
-        UnhookWindowsHookEx, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL,
+        GetWindowThreadProcessId, PeekMessageW, PostThreadMessageW, SetWindowsHookExW,
+        TranslateMessage, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT,
+        PM_NOREMOVE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_USER,
     };
 
     static SENDER: Mutex<Option<SyncSender<Event>>> = Mutex::new(None);
@@ -154,10 +155,44 @@ mod imp {
         unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
     }
 
+    struct HookGuard(HHOOK);
+    impl Drop for HookGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    UnhookWindowsHookEx(self.0);
+                }
+            }
+        }
+    }
+
+    struct SenderGuard;
+    impl Drop for SenderGuard {
+        fn drop(&mut self) {
+            *SENDER
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+    }
+
+    fn stop_worker(thread_id: u32, worker: JoinHandle<()>) {
+        for _ in 0..50 {
+            if worker.is_finished() {
+                break;
+            }
+            if unsafe { PostThreadMessageW(thread_id, WM_QUIT, 0, 0) } != 0 {
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let _ = worker.join();
+    }
+
     pub struct Recorder {
         thread_id: u32,
         worker: Option<JoinHandle<()>>,
         events: Receiver<Event>,
+        _sender_guard: SenderGuard,
     }
 
     impl Recorder {
@@ -168,48 +203,55 @@ mod imp {
         
 
         fn start_with(desktop: bool, include_injected: bool) -> Result<Self> {
+            let (sender, events) = mpsc::sync_channel(4096);
             {
-                let guard = SENDER
+                let mut guard = SENDER
                     .lock()
                     .map_err(|_| anyhow::anyhow!(crate::i18n::text("msg.c7c0240d68ec7ca0")))?;
                 if guard.is_some() {
                     bail!(crate::i18n::text("msg.acafcdacd4cbec16"));
                 }
+                DESKTOP.store(desktop, Ordering::Relaxed);
+                INCLUDE_INJECTED.store(include_injected, Ordering::Relaxed);
+                OWNER.store(std::process::id(), Ordering::Relaxed);
+                BUTTONS.store(0, Ordering::Relaxed);
+                *LAST_MOVE
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                OVERFLOW.store(false, Ordering::Relaxed);
+                *guard = Some(sender);
             }
-            DESKTOP.store(desktop, Ordering::Relaxed);
-            INCLUDE_INJECTED.store(include_injected, Ordering::Relaxed);
-            OWNER.store(std::process::id(), Ordering::Relaxed);
-            BUTTONS.store(0, Ordering::Relaxed);
-            *LAST_MOVE
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-            OVERFLOW.store(false, Ordering::Relaxed);
-            let (sender, events) = mpsc::sync_channel(4096);
-            *SENDER
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sender);
+            let sender_guard = SenderGuard;
             let (ready_sender, ready) = mpsc::channel();
             let worker = thread::Builder::new()
                 .name("codebase-input-hooks".into())
                 .spawn(move || unsafe {
+                    // Force creation of the Win32 thread message queue before
+                    // signaling readiness so PostThreadMessageW(WM_QUIT) cannot
+                    // race ahead of GetMessageW and fail with ERROR_INVALID_THREAD_ID.
+                    let mut message: MSG = std::mem::zeroed();
+                    PeekMessageW(&mut message, std::ptr::null_mut(), WM_USER, WM_USER, PM_NOREMOVE);
                     let module = GetModuleHandleW(std::ptr::null());
-                    let keyboard =
-                        SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), module, 0);
-                    let mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), module, 0);
+                    let keyboard = HookGuard(SetWindowsHookExW(
+                        WH_KEYBOARD_LL,
+                        Some(keyboard_hook),
+                        module,
+                        0,
+                    ));
+                    let mouse = HookGuard(SetWindowsHookExW(
+                        WH_MOUSE_LL,
+                        Some(mouse_hook),
+                        module,
+                        0,
+                    ));
                     let thread_id = GetCurrentThreadId();
-                    let _ = ready_sender.send((!keyboard.is_null(), !mouse.is_null(), thread_id));
-                    if !keyboard.is_null() && !mouse.is_null() {
-                        let mut message: MSG = std::mem::zeroed();
+                    let ok = !keyboard.0.is_null() && !mouse.0.is_null();
+                    let _ = ready_sender.send((!keyboard.0.is_null(), !mouse.0.is_null(), thread_id));
+                    if ok {
                         while GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) > 0 {
                             TranslateMessage(&message);
                             DispatchMessageW(&message);
                         }
-                    }
-                    if !keyboard.is_null() {
-                        UnhookWindowsHookEx(keyboard);
-                    }
-                    if !mouse.is_null() {
-                        UnhookWindowsHookEx(mouse);
                     }
                 })
                 .context(crate::i18n::text("msg.c388d229972a5dc8"))?;
@@ -217,17 +259,14 @@ mod imp {
                 .recv()
                 .context(crate::i18n::text("msg.8e9300ac45155685"))?;
             if !keyboard_ok || !mouse_ok {
-                let _ = unsafe { PostThreadMessageW(thread_id, WM_QUIT, 0, 0) };
-                let _ = worker.join();
-                *SENDER
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                stop_worker(thread_id, worker);
                 bail!(crate::i18n::text("msg.cd038d2a0b975cd4"));
             }
             Ok(Self {
                 thread_id,
                 worker: Some(worker),
                 events,
+                _sender_guard: sender_guard,
             })
         }
 
@@ -242,13 +281,9 @@ mod imp {
 
     impl Drop for Recorder {
         fn drop(&mut self) {
-            let _ = unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0) };
             if let Some(worker) = self.worker.take() {
-                let _ = worker.join();
+                stop_worker(self.thread_id, worker);
             }
-            *SENDER
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         }
     }
     
@@ -258,27 +293,27 @@ mod imp {
 mod imp {
     use super::Event;
     use anyhow::{bail, Result};
-    use std::sync::mpsc::{self, Receiver};
 
-    pub struct Recorder {
-        events: Receiver<Event>,
-    }
+    pub struct Recorder;
 
     impl Recorder {
         pub fn start(_: bool) -> Result<Self> {
-            let (_sender, events) = mpsc::channel();
-            Ok(Self { events })
+            bail!(crate::i18n::text("msg.cd038d2a0b975cd4"));
         }
         pub fn drain(&self) -> Vec<Event> {
-            self.events.try_iter().collect()
+            Vec::new()
         }
     }
 }
+
+pub const SUPPORTED: bool = cfg!(windows);
 
 pub use imp::Recorder;
 
 pub fn start(desktop: bool) -> Result<Recorder> {
     Recorder::start(desktop)
 }
+
+
 
 

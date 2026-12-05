@@ -27,12 +27,12 @@ impl Composition {
             match event {
                 Event::Ime(ImeEvent::Enabled) => self.active = true,
                 Event::Ime(ImeEvent::Preedit(text)) => {
-                    self.active = true;
                     self.preedit = text
                         .chars()
                         .filter(|ch| !ch.is_control())
                         .take(256)
                         .collect();
+                    self.active = !self.preedit.is_empty();
                 }
                 Event::Ime(ImeEvent::Commit(text)) => {
                     self.clear();

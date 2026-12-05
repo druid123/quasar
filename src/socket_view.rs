@@ -198,22 +198,8 @@ impl Manager {
                     )
                     .clicked()
                     {
-                        let selected: Vec<Row> = self
-                            .rows
-                            .iter()
-                            .filter(|r| {
-                                self.protocol_filter.matches(&r.protocol)
-                                    && self.state_filter.matches(state_key(&r.state))
-                                    && (self.filter.trim().is_empty()
-                                        || format!(
-                                            "{} {} {} {} {:?}",
-                                            r.protocol, r.local, r.remote, r.state, r.pid
-                                        )
-                                        .to_lowercase()
-                                        .contains(&self.filter.to_lowercase()))
-                            })
-                            .cloned()
-                            .collect();
+                        let selected: Vec<Row> =
+                            self.filtered_rows().into_iter().cloned().collect();
                         if let Some(broker) = broker.as_deref_mut() {
                             match crate::network_xlsx::ExportTask::start(
                                 ui.ctx(),
@@ -253,20 +239,7 @@ impl Manager {
                 });
             },
         );
-        let filter = self.filter.trim().to_ascii_lowercase();
-        let rows: Vec<_> = self
-            .rows
-            .iter()
-            .filter(|row| {
-                (self.protocol_filter.matches(&row.protocol)
-                    && self.state_filter.matches(state_key(&row.state)))
-                    && (filter.is_empty()
-                        || [&row.protocol, &row.local, &row.remote, &row.state]
-                            .iter()
-                            .any(|value| value.to_ascii_lowercase().contains(&filter))
-                        || row.pid.is_some_and(|pid| pid.to_string().contains(&filter)))
-            })
-            .collect();
+        let rows = self.filtered_rows();
         ui.separator();
         cells(
             ui,
@@ -309,6 +282,37 @@ impl Manager {
             self.rows.len()
         ));
         crate::ui_widgets::error_notification(ui, &self.error.display());
+    }
+
+    fn matches_filter(&self, row: &Row) -> bool {
+        if !self.protocol_filter.matches(&row.protocol)
+            || !self.state_filter.matches(state_key(&row.state))
+        {
+            return false;
+        }
+        let needle = self.filter.trim().to_lowercase();
+        if needle.is_empty() {
+            return true;
+        }
+        [
+            row.protocol.as_str(),
+            row.local.as_str(),
+            row.remote.as_str(),
+            row.state.as_str(),
+            state_name(&row.state),
+        ]
+        .iter()
+        .any(|value| value.to_lowercase().contains(&needle))
+            || row
+                .pid
+                .is_some_and(|pid| pid.to_string().contains(&needle))
+    }
+
+    fn filtered_rows(&self) -> Vec<&Row> {
+        self.rows
+            .iter()
+            .filter(|row| self.matches_filter(row))
+            .collect()
     }
 }
 
@@ -384,14 +388,14 @@ fn read_sockets() -> Result<Vec<Row>> {
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $rows = @(
-  Get-NetTCPConnection | ForEach-Object {
+  Get-NetTCPConnection -ErrorAction SilentlyContinue | ForEach-Object {
     [pscustomobject]@{
       protocol = 'TCP'; local = ('[{0}]:{1}' -f $_.LocalAddress,$_.LocalPort)
       remote = ('[{0}]:{1}' -f $_.RemoteAddress,$_.RemotePort)
       state = [string]$_.State; pid = $_.OwningProcess
     }
   }
-  Get-NetUDPEndpoint | ForEach-Object {
+  Get-NetUDPEndpoint -ErrorAction SilentlyContinue | ForEach-Object {
     [pscustomobject]@{
       protocol = 'UDP'; local = ('[{0}]:{1}' -f $_.LocalAddress,$_.LocalPort)
       remote = '—'; state = 'Bound'; pid = $_.OwningProcess
@@ -400,7 +404,7 @@ $rows = @(
 )
 ConvertTo-Json -InputObject $rows -Compress
 "#;
-    let output = Command::new("powershell.exe")
+    let output = Command::new(crate::network_diagnostics::windows_powershell_path())
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .creation_flags(0x0800_0000)
         .output()

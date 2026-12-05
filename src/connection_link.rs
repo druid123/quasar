@@ -22,6 +22,7 @@ pub fn ssh_profile(uri: &str) -> Result<Session> {
     let (user, endpoint) = if let Some((user, endpoint)) = authority.split_once('@') {
         ensure!(
             !user.is_empty()
+                && !user.starts_with('-')
                 && user
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte)),

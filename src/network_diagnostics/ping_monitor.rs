@@ -284,6 +284,46 @@ fn probe_outcome_to_event(
 }
 
 #[cfg(windows)]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RequestOptions {
+    ttl: u8,
+    tos: u8,
+    flags: u8,
+    options_size: u8,
+    options_data: *mut u8,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ReplyOptions {
+    ttl: u8,
+    tos: u8,
+    flags: u8,
+    options_size: u8,
+    #[cfg(target_pointer_width = "64")]
+    options_data: u32,
+    #[cfg(not(target_pointer_width = "64"))]
+    options_data: *mut u8,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct Reply {
+    address: u32,
+    status: u32,
+    rtt: u32,
+    size: u16,
+    reserved: u16,
+    #[cfg(target_pointer_width = "64")]
+    data: u32,
+    #[cfg(not(target_pointer_width = "64"))]
+    data: *mut core::ffi::c_void,
+    options: ReplyOptions,
+}
+
+#[cfg(windows)]
 struct WorkerIcmp {
     handle: isize,
 }
@@ -307,31 +347,6 @@ impl WorkerIcmp {
         let IpAddr::V4(ip) = ip else {
             return network_probe::echo(ip, ttl, timeout_ms);
         };
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct Options {
-            ttl: u8,
-            tos: u8,
-            flags: u8,
-            size: u8,
-            #[cfg(target_pointer_width = "64")]
-            data: u32,
-            #[cfg(not(target_pointer_width = "64"))]
-            data: *mut u8,
-        }
-        #[repr(C)]
-        struct Reply {
-            address: u32,
-            status: u32,
-            rtt: u32,
-            size: u16,
-            reserved: u16,
-            #[cfg(target_pointer_width = "64")]
-            data: u32,
-            #[cfg(not(target_pointer_width = "64"))]
-            data: *mut core::ffi::c_void,
-            options: Options,
-        }
         #[link(name = "iphlpapi")]
         extern "system" {
             fn IcmpSendEcho(
@@ -339,22 +354,19 @@ impl WorkerIcmp {
                 destination_address: u32,
                 request_data: *const core::ffi::c_void,
                 request_size: u16,
-                request_options: *const Options,
+                request_options: *const RequestOptions,
                 reply_buffer: *mut core::ffi::c_void,
                 reply_size: u32,
                 timeout: u32,
             ) -> u32;
         }
         let payload = [0x51u8; 32];
-        let options = Options {
+        let options = RequestOptions {
             ttl,
             tos: 0,
             flags: 0,
-            size: 0,
-            #[cfg(target_pointer_width = "64")]
-            data: 0,
-            #[cfg(not(target_pointer_width = "64"))]
-            data: std::ptr::null_mut(),
+            options_size: 0,
+            options_data: std::ptr::null_mut(),
         };
         let mut reply_buf = vec![0u64; 128];
         let dest = u32::from_ne_bytes(ip.octets());
@@ -740,27 +752,37 @@ fn line_target(line: &PingLine) -> Option<&str> {
     }
 }
 
+fn reply_cell_values(status: u32, rtt: u32) -> String {
+    if status == 0 {
+        crate::tr_format!("msg.026105126987451c", rtt = rtt)
+    } else {
+        network_probe::status_text(status).to_string()
+    }
+}
+
+#[allow(dead_code)]
 fn reply_cell(line: &PingLine) -> String {
     let PingLine::Reply { rtt, status, .. } = line else {
         return String::new();
     };
-    if *status == 0 {
-        crate::tr_format!("msg.026105126987451c", rtt = rtt)
-    } else {
-        network_probe::status_text(*status).to_string()
-    }
+    reply_cell_values(*status, *rtt)
 }
 
 fn journal_table<'a>(
     log: &'a VecDeque<PingLine>,
     targets: &[String],
 ) -> Vec<(&'a str, Vec<Option<&'a PingLine>>)> {
+    let target_columns: std::collections::HashMap<&str, usize> = targets
+        .iter()
+        .enumerate()
+        .map(|(index, name)| (name.as_str(), index))
+        .collect();
     let mut requests = BTreeMap::<&str, Vec<Vec<Option<&PingLine>>>>::new();
     for line in log {
         let PingLine::Reply { time, target, .. } = line else {
             continue;
         };
-        let Some(column) = targets.iter().position(|name| name == target) else {
+        let Some(&column) = target_columns.get(target.as_str()) else {
             continue;
         };
         let rows = requests.entry(time).or_default();
@@ -899,6 +921,12 @@ enum IoOutcome {
 }
 
 #[derive(Default)]
+struct CachedJournalTable {
+    names: Vec<String>,
+    rows: Vec<(String, Vec<Option<(u32, u32)>>)>,
+}
+
+#[derive(Default)]
 pub(super) struct Monitor {
     input: String,
     targets: Vec<Target>,
@@ -910,6 +938,7 @@ pub(super) struct Monitor {
     drag_base: BTreeSet<usize>,
     drag_add: bool,
     view: Target,
+    view_table: CachedJournalTable,
     view_dirty: bool,
     view_running: bool,
     chart: bool,
@@ -966,21 +995,41 @@ impl Monitor {
                     view.target = target.target.clone();
                     view.log = target.log.clone();
                 }
+                self.view_table = CachedJournalTable::default();
             } else {
                 view.target =
                     crate::tr_format!("msg.81f5c5d602342ae4", count = self.selected.len());
-                let names: BTreeSet<_> = self
+                let ordered_names: Vec<String> = self
                     .selected
                     .iter()
                     .filter_map(|index| self.targets.get(*index))
-                    .map(|target| target.target.as_str())
+                    .map(|target| target.target.clone())
                     .collect();
+                let names: BTreeSet<&str> =
+                    ordered_names.iter().map(String::as_str).collect();
                 view.log = self
                     .journal
                     .iter()
                     .filter(|line| line_target(line).is_some_and(|target| names.contains(target)))
                     .cloned()
                     .collect();
+                let table_rows = journal_table(&view.log, &ordered_names)
+                    .into_iter()
+                    .map(|(time, cells)| {
+                        let mapped = cells
+                            .into_iter()
+                            .map(|cell| match cell {
+                                Some(PingLine::Reply { status, rtt, .. }) => Some((*status, *rtt)),
+                                _ => None,
+                            })
+                            .collect();
+                        (time.to_owned(), mapped)
+                    })
+                    .collect();
+                self.view_table = CachedJournalTable {
+                    names: ordered_names,
+                    rows: table_rows,
+                };
             }
             self.view_running = false;
             for index in &self.selected {
@@ -1155,6 +1204,7 @@ impl Monitor {
             self.journal
                 .retain(|line| line_target(line) != Some(self.targets[index].target.as_str()));
             self.targets[index].reset_history();
+            self.targets[index].hostname = None;
             self.targets[index].target = target;
             self.targets[index].address = address;
             self.view_dirty = true;
@@ -1271,6 +1321,7 @@ impl Monitor {
             match ticket.try_take() {
                 None => self.picker = Some((ticket, export)),
                 Some(crate::file_picker_broker::Reply::Selected(selection)) => {
+                    let overwrite_confirmed = selection.overwrite_confirmed;
                     if let Some(path) = selection.paths.into_iter().next() {
                         let (send, receive) = mpsc::channel();
                         if export {
@@ -1278,9 +1329,13 @@ impl Monitor {
                             if thread::Builder::new()
                                 .name("ping-export".into())
                                 .spawn(move || {
-                                    let res = crate::export_file::write(&path, csv.as_bytes())
-                                        .map(|()| IoOutcome::Exported)
-                                        .map_err(|e| format!("{e:#}"));
+                                    let res = write_csv_export(
+                                        &path,
+                                        csv.as_bytes(),
+                                        overwrite_confirmed,
+                                    )
+                                    .map(|()| IoOutcome::Exported)
+                                    .map_err(|e| format!("{e:#}"));
                                     let _ = send.send(res);
                                 })
                                 .is_ok()
@@ -1853,39 +1908,105 @@ impl Monitor {
                 }
                 let line = ui.text_style_height(&egui::TextStyle::Monospace);
                 if self.selected.len() > 1 {
-                    let names: Vec<String> = self
-                        .selected
-                        .iter()
-                        .filter_map(|index| self.targets.get(*index))
-                        .map(|target| target.target.clone())
-                        .collect();
-                    let rows = journal_table(log, &names);
+                    let row_h = line + 4.0;
+                    let time_col_w = 110.0_f32;
+                    let col_w = 130.0_f32;
+                    let col_count = self.view_table.names.len();
+                    let total_w = time_col_w + col_w * col_count as f32;
+                    let font_id = egui::TextStyle::Monospace.resolve(ui.style());
+                    let header_font = egui::TextStyle::Body.resolve(ui.style());
+                    let text_color = ui.visuals().text_color();
+                    let strong_color = ui.visuals().strong_text_color();
+                    let stripe_color = ui.visuals().faint_bg_color;
+                    let time_header = crate::i18n::text("msg.e08bc1c8b18c165b");
                     egui::ScrollArea::both()
                         .id_salt("ping-log-table")
                         .auto_shrink([false, false])
                         .stick_to_bottom(true)
-                        .show(ui, |ui| {
-                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-                            egui::Grid::new("ping-log-grid")
-                                .striped(true)
-                                .spacing([18., 4.])
-                                .show(ui, |ui| {
-                                    ui.strong(crate::i18n::text("msg.e08bc1c8b18c165b"));
-                                    for name in &names {
-                                        ui.strong(name);
+                        .show_rows(ui, row_h, self.view_table.rows.len() + 1, |ui, range| {
+                            for row_idx in range {
+                                let (rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(total_w, row_h),
+                                    egui::Sense::hover(),
+                                );
+                                let clip = ui.clip_rect();
+                                if row_idx > 0 && row_idx % 2 == 0 {
+                                    ui.painter().rect_filled(
+                                        rect.intersect(clip),
+                                        0.0,
+                                        stripe_color,
+                                    );
+                                }
+                                let time_rect = egui::Rect::from_min_max(
+                                    rect.min,
+                                    egui::pos2(rect.left() + time_col_w - 8.0, rect.bottom()),
+                                );
+                                if time_rect.intersects(clip) {
+                                    let painter =
+                                        ui.painter().with_clip_rect(time_rect.intersect(clip));
+                                    if row_idx == 0 {
+                                        painter.text(
+                                            egui::pos2(time_rect.left(), time_rect.center().y),
+                                            egui::Align2::LEFT_CENTER,
+                                            time_header,
+                                            header_font.clone(),
+                                            strong_color,
+                                        );
+                                    } else {
+                                        painter.text(
+                                            egui::pos2(time_rect.left(), time_rect.center().y),
+                                            egui::Align2::LEFT_CENTER,
+                                            &self.view_table.rows[row_idx - 1].0,
+                                            font_id.clone(),
+                                            text_color,
+                                        );
                                     }
-                                    ui.end_row();
-                                    for (time, row) in rows {
-                                        ui.monospace(time);
-                                        for cell in row {
-                                            match cell {
-                                                Some(line) => ui.monospace(reply_cell(line)),
-                                                None => ui.monospace("—"),
+                                }
+                                let cols_left = rect.left() + time_col_w;
+                                let first_col =
+                                    ((clip.left() - cols_left) / col_w).floor().max(0.0) as usize;
+                                let last_col = (((clip.right() - cols_left) / col_w)
+                                    .ceil()
+                                    .max(0.0)
+                                    as usize)
+                                    .min(col_count);
+                                for col in first_col..last_col {
+                                    let x = cols_left + col as f32 * col_w;
+                                    let cell_rect = egui::Rect::from_min_max(
+                                        egui::pos2(x, rect.top()),
+                                        egui::pos2(x + col_w - 8.0, rect.bottom()),
+                                    );
+                                    if !cell_rect.intersects(clip) {
+                                        continue;
+                                    }
+                                    let painter =
+                                        ui.painter().with_clip_rect(cell_rect.intersect(clip));
+                                    if row_idx == 0 {
+                                        painter.text(
+                                            egui::pos2(cell_rect.left(), cell_rect.center().y),
+                                            egui::Align2::LEFT_CENTER,
+                                            &self.view_table.names[col],
+                                            header_font.clone(),
+                                            strong_color,
+                                        );
+                                    } else {
+                                        let cell_text =
+                                            match self.view_table.rows[row_idx - 1].1[col] {
+                                                Some((status, rtt)) => {
+                                                    reply_cell_values(status, rtt)
+                                                }
+                                                None => "—".to_owned(),
                                             };
-                                        }
-                                        ui.end_row();
+                                        painter.text(
+                                            egui::pos2(cell_rect.left(), cell_rect.center().y),
+                                            egui::Align2::LEFT_CENTER,
+                                            cell_text,
+                                            font_id.clone(),
+                                            text_color,
+                                        );
                                     }
-                                });
+                                }
+                            }
                         });
                 } else {
                     egui::ScrollArea::both()
@@ -2178,48 +2299,221 @@ fn draw_line(painter: &egui::Painter, points: &mut Vec<egui::Pos2>, tint: egui::
 
 
 
-fn parse_import_text(content: &str) -> Vec<(String, Option<IpAddr>)> {
-    let text = content.strip_prefix('\u{feff}').unwrap_or(content);
-    let mut seen = BTreeSet::<String>::new();
-    let mut out = Vec::new();
-    for raw_line in text.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
+fn parse_csv_records(text: &str) -> Vec<Vec<(String, bool)>> {
+    let mut records = Vec::new();
+    let mut record = Vec::new();
+    let mut field = String::new();
+    let mut quoted = false;
+    let mut in_quotes = false;
+    let mut at_field_start = true;
+    let mut chars = text.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    field.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                field.push(ch);
+            }
             continue;
         }
-        for raw_token in line.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
-            let token = raw_token.trim_matches(|c: char| c == '"' || c == '\'');
-            if token.is_empty() {
-                continue;
-            }
-            if token.contains('/') || is_ip_range(token) {
-                if let Some(ips) = expand_token(token) {
-                    for ip in ips {
-                        let s = ip.to_string();
-                        if seen.insert(s.to_ascii_lowercase()) {
-                            out.push((s, Some(ip)));
-                        }
-                        if out.len() >= LIMIT {
-                            return out;
-                        }
-                    }
+
+        if at_field_start && record.is_empty() && field.trim().is_empty() && ch == '#' {
+            for skip in chars.by_ref() {
+                if skip == '\n' {
+                    break;
                 }
-            } else if let Some(ip) = parse_ip_literal(token) {
+            }
+            field.clear();
+            quoted = false;
+            at_field_start = true;
+            continue;
+        }
+
+        match ch {
+            '"' if at_field_start && field.trim().is_empty() => {
+                field.clear();
+                in_quotes = true;
+                quoted = true;
+                at_field_start = false;
+            }
+            ',' | ';' => {
+                record.push((std::mem::take(&mut field), quoted));
+                quoted = false;
+                at_field_start = true;
+            }
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                if !record.is_empty() || !field.trim().is_empty() || quoted {
+                    record.push((std::mem::take(&mut field), quoted));
+                    records.push(std::mem::take(&mut record));
+                } else {
+                    field.clear();
+                }
+                quoted = false;
+                at_field_start = true;
+            }
+            '\n' => {
+                if !record.is_empty() || !field.trim().is_empty() || quoted {
+                    record.push((std::mem::take(&mut field), quoted));
+                    records.push(std::mem::take(&mut record));
+                } else {
+                    field.clear();
+                }
+                quoted = false;
+                at_field_start = true;
+            }
+            other => {
+                field.push(other);
+                if !other.is_whitespace() {
+                    at_field_start = false;
+                }
+            }
+        }
+    }
+    if !record.is_empty() || !field.trim().is_empty() || quoted {
+        record.push((field, quoted));
+        records.push(record);
+    }
+    records
+}
+
+fn header_target_column(record: &[(String, bool)]) -> Option<usize> {
+    if record.len() < 2 {
+        return None;
+    }
+    let normalized: Vec<String> = record
+        .iter()
+        .map(|(value, _)| value.trim().to_ascii_lowercase())
+        .collect();
+    if normalized.len() >= 4
+        && normalized[0] == "target"
+        && normalized[1] == "ip"
+        && normalized[2] == "hostname"
+        && normalized[3] == "status"
+    {
+        return Some(0);
+    }
+    let all_header_like = normalized.iter().all(|cell| {
+        !cell.is_empty()
+            && !cell.contains('.')
+            && !cell.contains(':')
+            && !cell.contains('/')
+            && parse_ip_literal(cell).is_none()
+            && !is_ip_range(cell)
+    });
+    if !all_header_like {
+        return None;
+    }
+    normalized
+        .iter()
+        .position(|cell| matches!(cell.as_str(), "target" | "ip" | "host" | "hostname" | "address" | "server"))
+}
+
+fn push_import_token(
+    token: &str,
+    seen: &mut BTreeSet<String>,
+    out: &mut Vec<(String, Option<IpAddr>)>,
+) -> bool {
+    let token = token.trim().trim_matches(|c: char| c == '"' || c == '\'');
+    if token.is_empty() {
+        return false;
+    }
+    if token.contains('/') || is_ip_range(token) {
+        if let Some(ips) = expand_token(token) {
+            for ip in ips {
                 let s = ip.to_string();
                 if seen.insert(s.to_ascii_lowercase()) {
                     out.push((s, Some(ip)));
                 }
-            } else if let Some(host) = domain(token) {
-                if seen.insert(host.clone()) {
-                    out.push((host, None));
+                if out.len() >= LIMIT {
+                    return true;
                 }
             }
-            if out.len() >= LIMIT {
-                return out;
+        }
+    } else if let Some(ip) = parse_ip_literal(token) {
+        let s = ip.to_string();
+        if seen.insert(s.to_ascii_lowercase()) {
+            out.push((s, Some(ip)));
+        }
+    } else if let Some(host) = domain(token) {
+        if seen.insert(host.clone()) {
+            out.push((host, None));
+        }
+    }
+    out.len() >= LIMIT
+}
+
+fn parse_import_text(content: &str) -> Vec<(String, Option<IpAddr>)> {
+    let text = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let records = parse_csv_records(text);
+    let mut seen = BTreeSet::<String>::new();
+    let mut out = Vec::new();
+    let mut iter = records.into_iter();
+    let mut target_column = None;
+    let mut first_record = None;
+    if let Some(first) = iter.next() {
+        if let Some(col) = header_target_column(&first) {
+            target_column = Some(col);
+        } else {
+            first_record = Some(first);
+        }
+    }
+    for record in first_record.into_iter().chain(iter) {
+        if let Some(col) = target_column {
+            if let Some((value, _)) = record.get(col) {
+                if push_import_token(value, &mut seen, &mut out) {
+                    return out;
+                }
+            }
+            continue;
+        }
+        if record.len() == 1 && !record[0].1 {
+            for token in record[0].0.split_whitespace() {
+                if push_import_token(token, &mut seen, &mut out) {
+                    return out;
+                }
+            }
+        } else {
+            for (value, _) in &record {
+                if push_import_token(value, &mut seen, &mut out) {
+                    return out;
+                }
             }
         }
     }
     out
+}
+
+fn write_csv_export(
+    path: &std::path::Path,
+    bytes: &[u8],
+    overwrite_confirmed: bool,
+) -> anyhow::Result<()> {
+    use std::io::Write;
+    crate::export_file::validate(path)?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    file.write_all(bytes)?;
+    file.flush()?;
+    if overwrite_confirmed {
+        crate::export_file::publish(file, path)?;
+    } else {
+        file.as_file().sync_all()?;
+        file.persist_noclobber(path).map_err(|e| e.error)?;
+        crate::export_file::success();
+    }
+    Ok(())
 }
 
 fn read_import_file(path: &std::path::Path) -> Result<Vec<(String, Option<IpAddr>)>, String> {
@@ -2251,10 +2545,17 @@ fn read_import_file(path: &std::path::Path) -> Result<Vec<(String, Option<IpAddr
 }
 
 fn csv_escape(value: &str) -> String {
-    if value.contains([',', '"', '\n', '\r']) {
-        format!("\"{}\"", value.replace('"', "\"\""))
+    let safe = if value.starts_with(['=', '+', '-', '@', '\t', '\r', '\n'])
+        || value.trim_start().starts_with(['=', '+', '-', '@'])
+    {
+        format!("'{value}")
     } else {
         value.to_owned()
+    };
+    if safe.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", safe.replace('"', "\"\""))
+    } else {
+        safe
     }
 }
 

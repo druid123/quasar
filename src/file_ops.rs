@@ -280,6 +280,14 @@ fn copy_inner(
                 Some(filetime::FileTime::from_last_modification_time(&metadata)),
             )?;
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = metadata.permissions().mode() & 0o777;
+            temporary
+                .as_file()
+                .set_permissions(fs::Permissions::from_mode(mode))?;
+        }
         temporary.as_file().sync_all()?;
         if cancel.load(Ordering::Relaxed) {
             bail!(LocalizedFileError("msg.3ec9783cba7c1d4b"));
@@ -343,7 +351,21 @@ pub fn remove_local(path: &Path) -> Result<()> {
     }
     let metadata = fs::symlink_metadata(path)?;
     if crate::sftp::local_link(&metadata) {
-        fs::remove_file(path)?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            // Directory symlinks and NTFS junctions have FILE_ATTRIBUTE_DIRECTORY (0x10)
+            // and require RemoveDirectoryW (`fs::remove_dir`), which removes only the reparse point.
+            if metadata.is_dir() || (metadata.file_attributes() & 0x10) != 0 {
+                fs::remove_dir(path)?;
+            } else {
+                fs::remove_file(path)?;
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            fs::remove_file(path)?;
+        }
     } else if metadata.is_dir() {
         fs::remove_dir_all(path)?;
     } else {
@@ -393,23 +415,303 @@ pub fn compress_local(paths: &[String], destination: &Path) -> Result<()> {
         .map_err(|error| error.error)?;
     Ok(())
 }
+fn tar_program() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            let system_tar = PathBuf::from(root).join("System32").join("tar.exe");
+            if system_tar.is_file() {
+                return system_tar;
+            }
+        }
+        PathBuf::from("tar.exe")
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from("tar")
+    }
+}
+
+fn validate_archive_entry_path(entry: &str) -> Result<PathBuf> {
+    let entry = entry.trim_end_matches('\r');
+    if entry.is_empty()
+        || entry.starts_with('/')
+        || entry.starts_with('\\')
+        || entry.contains('\\')
+        || entry.chars().any(char::is_control)
+    {
+        bail!(LocalizedFileError("msg.2138aa322edc18d3"));
+    }
+    let bytes = entry.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        bail!(LocalizedFileError("msg.2138aa322edc18d3"));
+    }
+    let mut relative = PathBuf::new();
+    for segment in entry.split('/') {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." {
+            bail!(LocalizedFileError("msg.2138aa322edc18d3"));
+        }
+        relative.push(segment);
+    }
+    Ok(relative)
+}
+
+fn validate_tar_archive(tar: &Path, archive: &Path) -> Result<()> {
+    let names_output = Command::new(tar).arg("-tf").arg(archive).output()?;
+    if !names_output.status.success() {
+        bail!(crate::tr_format!(
+            "msg.bbe5e2ea50ed3dfe",
+            String::from_utf8_lossy(&names_output.stderr)
+        ));
+    }
+    let names_text = std::str::from_utf8(&names_output.stdout)
+        .context(LocalizedFileError("msg.2138aa322edc18d3"))?;
+    for raw_line in names_text.lines() {
+        let trimmed = raw_line.trim_end_matches('\r');
+        if trimmed.is_empty() {
+            continue;
+        }
+        validate_archive_entry_path(trimmed)?;
+    }
+
+    let modes_output = Command::new(tar).arg("-tvf").arg(archive).output()?;
+    if !modes_output.status.success() {
+        bail!(crate::tr_format!(
+            "msg.bbe5e2ea50ed3dfe",
+            String::from_utf8_lossy(&modes_output.stderr)
+        ));
+    }
+    let modes_text = std::str::from_utf8(&modes_output.stdout)
+        .context(LocalizedFileError("msg.2138aa322edc18d3"))?;
+    for raw_line in modes_text.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let bytes = line.as_bytes();
+        if bytes.len() >= 10
+            && matches!(bytes[0], b'l' | b'h' | b'c' | b'b' | b'p')
+            && bytes[1..10]
+                .iter()
+                .all(|b| matches!(b, b'r' | b'w' | b'x' | b'-' | b's' | b'S' | b't' | b'T'))
+        {
+            bail!(LocalizedFileError("msg.2138aa322edc18d3"));
+        }
+    }
+    Ok(())
+}
+
+fn extract_zip_archive(archive: &Path, destination: &Path) -> Result<()> {
+    use std::io::{Seek, SeekFrom};
+
+    let mut file = fs::File::open(archive)?;
+    let file_len = file.metadata()?.len();
+    if file_len < 22 {
+        bail!(LocalizedFileError("msg.2138aa322edc18d3"));
+    }
+    let tail_len = file_len.min(65_557) as usize;
+    let tail_start = file_len - tail_len as u64;
+    file.seek(SeekFrom::Start(tail_start))?;
+    let mut tail = vec![0u8; tail_len];
+    file.read_exact(&mut tail)?;
+
+    let eocd_pos = (0..=tail_len.saturating_sub(22))
+        .rev()
+        .find(|&i| tail[i..i + 4] == [0x50, 0x4b, 0x05, 0x06])
+        .context(LocalizedFileError("msg.2138aa322edc18d3"))?;
+    let eocd = &tail[eocd_pos..];
+    let entry_count = u16::from_le_bytes([eocd[10], eocd[11]]) as usize;
+    let cd_size = u32::from_le_bytes([eocd[12], eocd[13], eocd[14], eocd[15]]) as usize;
+    let cd_offset = u32::from_le_bytes([eocd[16], eocd[17], eocd[18], eocd[19]]) as u64;
+    if cd_offset.saturating_add(cd_size as u64) > file_len {
+        bail!(LocalizedFileError("msg.2138aa322edc18d3"));
+    }
+
+    file.seek(SeekFrom::Start(cd_offset))?;
+    let mut cd = vec![0u8; cd_size];
+    file.read_exact(&mut cd)?;
+
+    let mut cursor = 0usize;
+    for _ in 0..entry_count {
+        if cursor + 46 > cd.len() || cd[cursor..cursor + 4] != [0x50, 0x4b, 0x01, 0x02] {
+            bail!(LocalizedFileError("msg.2138aa322edc18d3"));
+        }
+        let version_made_by = u16::from_le_bytes([cd[cursor + 4], cd[cursor + 5]]);
+        let flags = u16::from_le_bytes([cd[cursor + 8], cd[cursor + 9]]);
+        let method = u16::from_le_bytes([cd[cursor + 10], cd[cursor + 11]]);
+        let compressed_size = u32::from_le_bytes([
+            cd[cursor + 20],
+            cd[cursor + 21],
+            cd[cursor + 22],
+            cd[cursor + 23],
+        ]) as u64;
+        let uncompressed_size = u32::from_le_bytes([
+            cd[cursor + 24],
+            cd[cursor + 25],
+            cd[cursor + 26],
+            cd[cursor + 27],
+        ]) as u64;
+        let name_len = u16::from_le_bytes([cd[cursor + 28], cd[cursor + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([cd[cursor + 30], cd[cursor + 31]]) as usize;
+        let comment_len = u16::from_le_bytes([cd[cursor + 32], cd[cursor + 33]]) as usize;
+        let external_attr = u32::from_le_bytes([
+            cd[cursor + 38],
+            cd[cursor + 39],
+            cd[cursor + 40],
+            cd[cursor + 41],
+        ]);
+        let local_offset = u32::from_le_bytes([
+            cd[cursor + 42],
+            cd[cursor + 43],
+            cd[cursor + 44],
+            cd[cursor + 45],
+        ]) as u64;
+
+        let name_start = cursor + 46;
+        let name_end = name_start + name_len;
+        let next_cursor = name_end + extra_len + comment_len;
+        if next_cursor > cd.len() {
+            bail!(LocalizedFileError("msg.2138aa322edc18d3"));
+        }
+        cursor = next_cursor;
+
+        if flags & 1 != 0 {
+            bail!(LocalizedFileError("msg.2138aa322edc18d3"));
+        }
+        let unix_mode = if (version_made_by >> 8) == 3 {
+            Some(external_attr >> 16)
+        } else {
+            None
+        };
+        if let Some(mode) = unix_mode {
+            let file_type = mode & 0o170000;
+            if file_type == 0o120000
+                || file_type == 0o020000
+                || file_type == 0o060000
+                || file_type == 0o010000
+                || file_type == 0o140000
+            {
+                bail!(LocalizedFileError("msg.2138aa322edc18d3"));
+            }
+        }
+
+        let raw_name = std::str::from_utf8(&cd[name_start..name_end])
+            .context(LocalizedFileError("msg.2138aa322edc18d3"))?;
+        let is_dir = raw_name.ends_with('/');
+        let rel = validate_archive_entry_path(raw_name)?;
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        let out_path = destination.join(&rel);
+        reject_link(&out_path)?;
+
+        if is_dir {
+            fs::create_dir_all(&out_path)?;
+            continue;
+        }
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+
+        if local_offset.saturating_add(30) > file_len {
+            bail!(LocalizedFileError("msg.2138aa322edc18d3"));
+        }
+        file.seek(SeekFrom::Start(local_offset))?;
+        let mut local_header = [0u8; 30];
+        file.read_exact(&mut local_header)?;
+        if local_header[0..4] != [0x50, 0x4b, 0x03, 0x04] {
+            bail!(LocalizedFileError("msg.2138aa322edc18d3"));
+        }
+        let local_name_len = u16::from_le_bytes([local_header[26], local_header[27]]) as u64;
+        let local_extra_len = u16::from_le_bytes([local_header[28], local_header[29]]) as u64;
+        let data_offset = local_offset
+            .saturating_add(30)
+            .saturating_add(local_name_len)
+            .saturating_add(local_extra_len);
+        if data_offset.saturating_add(compressed_size) > file_len {
+            bail!(LocalizedFileError("msg.2138aa322edc18d3"));
+        }
+        file.seek(SeekFrom::Start(data_offset))?;
+
+        let mut output = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&out_path)?;
+        let written = match method {
+            0 => {
+                let mut reader = (&mut file).take(compressed_size);
+                io::copy(&mut reader, &mut output)?
+            }
+            8 => {
+                let limited = (&mut file).take(compressed_size);
+                let mut decoder = flate2::read::DeflateDecoder::new(limited);
+                io::copy(&mut decoder, &mut output)?
+            }
+            _ => bail!(LocalizedFileError("msg.2138aa322edc18d3")),
+        };
+        if written != uncompressed_size {
+            bail!(LocalizedFileError("msg.2138aa322edc18d3"));
+        }
+        #[cfg(unix)]
+        if let Some(mode) = unix_mode {
+            use std::os::unix::fs::PermissionsExt;
+            let perm = mode & 0o777;
+            if perm != 0 {
+                output.set_permissions(fs::Permissions::from_mode(perm))?;
+            }
+        }
+        output.sync_all()?;
+    }
+    Ok(())
+}
+
 pub fn extract_local(path: &Path) -> Result<()> {
+    reject_link(path)?;
+    let parent = path
+        .parent()
+        .context(LocalizedFileError("msg.19d11a1a74494250"))?;
+    let _guards = guard_destination(parent)?;
     let mut name = path.as_os_str().to_os_string();
     name.push(".extracted");
     let destination = PathBuf::from(name);
-    fs::create_dir(&destination)?;
-    let output = Command::new("tar")
-        .arg("-xkf")
-        .arg(path)
-        .arg("-C")
-        .arg(&destination)
-        .output()?;
-    if !output.status.success() {
-        bail!(crate::tr_format!(
-            "msg.bbe5e2ea50ed3dfe",
-            String::from_utf8_lossy(&output.stderr)
-        ));
+    reject_link(&destination)?;
+    if destination.exists() {
+        bail!(LocalizedFileError("msg.b4be0c8928aa4f2f"));
     }
+
+    let staging = tempfile::Builder::new()
+        .prefix(".qz-extract-")
+        .tempdir_in(parent)?;
+    let staged = staging.path().join("content");
+    fs::create_dir(&staged)?;
+
+    let is_zip = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.to_ascii_lowercase().ends_with(".zip"));
+
+    if is_zip {
+        extract_zip_archive(path, &staged)?;
+    } else {
+        let tar = tar_program();
+        validate_tar_archive(&tar, path)?;
+        let output = Command::new(&tar)
+            .arg("-xkf")
+            .arg(path)
+            .arg("-C")
+            .arg(&staged)
+            .arg("--no-same-owner")
+            .arg("--no-same-permissions")
+            .output()?;
+        if !output.status.success() {
+            bail!(crate::tr_format!(
+                "msg.bbe5e2ea50ed3dfe",
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+    }
+
+    publish_backup(&staged, &destination)?;
     Ok(())
 }
 pub(crate) fn search_names(
@@ -674,7 +976,337 @@ pub(crate) fn remove_verified_local(
 
 
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+pub(crate) fn remove_verified_local(
+    source: &Path,
+    staged: &Path,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    use std::{
+        ffi::{CStr, CString, OsStr, OsString},
+        os::unix::{
+            ffi::OsStrExt,
+            io::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+        },
+    };
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct StatIdentity {
+        dev: libc::dev_t,
+        ino: libc::ino_t,
+        size: libc::off_t,
+        mtime: libc::time_t,
+        mtime_nsec: libc::c_long,
+        ctime: libc::time_t,
+        ctime_nsec: libc::c_long,
+        is_dir: bool,
+    }
+
+    impl StatIdentity {
+        fn from_stat(st: &libc::stat) -> Self {
+            Self {
+                dev: st.st_dev,
+                ino: st.st_ino,
+                size: st.st_size,
+                mtime: st.st_mtime,
+                mtime_nsec: st.st_mtime_nsec as libc::c_long,
+                ctime: st.st_ctime,
+                ctime_nsec: st.st_ctime_nsec as libc::c_long,
+                is_dir: (st.st_mode & libc::S_IFMT) == libc::S_IFDIR,
+            }
+        }
+    }
+
+    enum VerifiedNode {
+        File {
+            name: CString,
+            identity: StatIdentity,
+        },
+        Dir {
+            name: CString,
+            identity: StatIdentity,
+            expected_names: Vec<OsString>,
+            children: Vec<VerifiedNode>,
+        },
+    }
+
+    fn path_to_cstring(path: &OsStr) -> Result<CString> {
+        CString::new(path.as_bytes()).map_err(|_| anyhow::anyhow!(LocalizedFileError("msg.325f8411acbf5079")))
+    }
+
+    fn fstat_fd(fd: RawFd) -> io::Result<libc::stat> {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd, &mut st) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(st)
+    }
+
+    fn fstatat_nofollow(dir_fd: RawFd, name: &CStr) -> io::Result<libc::stat> {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstatat(dir_fd, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(st)
+    }
+
+    fn openat_nofollow(dir_fd: RawFd, name: &CStr, directory: bool) -> Result<OwnedFd> {
+        let mut flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        if directory {
+            flags |= libc::O_DIRECTORY;
+        }
+        let fd = unsafe { libc::openat(dir_fd, name.as_ptr(), flags) };
+        if fd < 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ELOOP) {
+                bail!(LocalizedFileError("msg.68827dfe8d538a9c"));
+            }
+            return Err(err.into());
+        }
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    fn read_dir_names_fd(dir_fd: RawFd) -> io::Result<Vec<OsString>> {
+        let dup_fd = unsafe { libc::fcntl(dir_fd, libc::F_DUPFD_CLOEXEC, 0) };
+        if dup_fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let dirp = unsafe { libc::fdopendir(dup_fd) };
+        if dirp.is_null() {
+            let err = io::Error::last_os_error();
+            unsafe { libc::close(dup_fd) };
+            return Err(err);
+        }
+        struct DirGuard(*mut libc::DIR);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                unsafe { libc::closedir(self.0) };
+            }
+        }
+        let guard = DirGuard(dirp);
+        let mut names = Vec::new();
+        loop {
+            let entry = unsafe { libc::readdir(guard.0) };
+            if entry.is_null() {
+                break;
+            }
+            let c_name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+            let bytes = c_name.to_bytes();
+            if bytes == b"." || bytes == b".." {
+                continue;
+            }
+            names.push(OsStr::from_bytes(bytes).to_os_string());
+        }
+        names.sort();
+        Ok(names)
+    }
+
+    fn verify_node(
+        parent_fd: RawFd,
+        name: &OsStr,
+        staged: &Path,
+        cancel: &AtomicBool,
+        depth: usize,
+    ) -> Result<VerifiedNode> {
+        if cancel.load(Ordering::Relaxed) {
+            bail!(LocalizedFileError("msg.37f35410635b4fad"));
+        }
+        if depth >= 128 {
+            bail!(LocalizedFileError("msg.20a70e3706fd52aa"));
+        }
+        let c_name = path_to_cstring(name)?;
+        let lstat = fstatat_nofollow(parent_fd, &c_name)?;
+        let kind = lstat.st_mode & libc::S_IFMT;
+        if kind == libc::S_IFLNK {
+            bail!(LocalizedFileError("msg.68827dfe8d538a9c"));
+        }
+        let is_dir = kind == libc::S_IFDIR;
+        if !is_dir && kind != libc::S_IFREG {
+            bail!(LocalizedFileError("msg.325f8411acbf5079"));
+        }
+        let fd = openat_nofollow(parent_fd, &c_name, is_dir)?;
+        let st = fstat_fd(fd.as_raw_fd())?;
+        if st.st_dev != lstat.st_dev
+            || st.st_ino != lstat.st_ino
+            || (st.st_mode & libc::S_IFMT) != kind
+        {
+            bail!(LocalizedFileError("msg.325f8411acbf5079"));
+        }
+        let identity = StatIdentity::from_stat(&st);
+        if is_dir {
+            let mut staged_names = fs::read_dir(staged)?
+                .map(|entry| entry.map(|e| e.file_name()))
+                .collect::<io::Result<Vec<_>>>()?;
+            staged_names.sort();
+            let source_names = read_dir_names_fd(fd.as_raw_fd())?;
+            if source_names != staged_names {
+                bail!(LocalizedFileError("msg.325f8411acbf5079"));
+            }
+            let mut children = Vec::with_capacity(staged_names.len());
+            for child_name in &staged_names {
+                children.push(verify_node(
+                    fd.as_raw_fd(),
+                    child_name,
+                    &staged.join(child_name),
+                    cancel,
+                    depth + 1,
+                )?);
+            }
+            if read_dir_names_fd(fd.as_raw_fd())? != staged_names {
+                bail!(LocalizedFileError("msg.325f8411acbf5079"));
+            }
+            Ok(VerifiedNode::Dir {
+                name: c_name,
+                identity,
+                expected_names: staged_names,
+                children,
+            })
+        } else {
+            let mut expected = fs::File::open(staged)?;
+            let expected_meta = expected.metadata()?;
+            if !expected_meta.is_file() || (st.st_size as u64) != expected_meta.len() {
+                bail!(LocalizedFileError("msg.325f8411acbf5079"));
+            }
+            let mut left = fs::File::from(fd);
+            let mut a = [0u8; 65536];
+            let mut b = [0u8; 65536];
+            let length = expected_meta.len();
+            let mut compared = 0u64;
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    bail!(LocalizedFileError("msg.37f35410635b4fad"));
+                }
+                let n = left.read(&mut a)?;
+                if n == 0 {
+                    break;
+                }
+                expected.read_exact(&mut b[..n])?;
+                if a[..n] != b[..n] {
+                    bail!(LocalizedFileError("msg.325f8411acbf5079"));
+                }
+                compared += n as u64;
+            }
+            let after_read = fstat_fd(left.as_raw_fd())?;
+            if compared != length
+                || StatIdentity::from_stat(&after_read) != identity
+                || expected.read(&mut b[..1])? != 0
+            {
+                bail!(LocalizedFileError("msg.325f8411acbf5079"));
+            }
+            Ok(VerifiedNode::File {
+                name: c_name,
+                identity,
+            })
+        }
+    }
+
+    fn recheck_node(parent_fd: RawFd, node: &VerifiedNode, cancel: &AtomicBool) -> Result<()> {
+        if cancel.load(Ordering::Relaxed) {
+            bail!(LocalizedFileError("msg.37f35410635b4fad"));
+        }
+        match node {
+            VerifiedNode::File { name, identity } => {
+                let st = fstatat_nofollow(parent_fd, name)?;
+                if (st.st_mode & libc::S_IFMT) != libc::S_IFREG
+                    || StatIdentity::from_stat(&st) != *identity
+                {
+                    bail!(LocalizedFileError("msg.325f8411acbf5079"));
+                }
+                Ok(())
+            }
+            VerifiedNode::Dir {
+                name,
+                identity,
+                expected_names,
+                children,
+            } => {
+                let dir_fd = openat_nofollow(parent_fd, name, true)?;
+                let st = fstat_fd(dir_fd.as_raw_fd())?;
+                if st.st_dev != identity.dev || st.st_ino != identity.ino {
+                    bail!(LocalizedFileError("msg.325f8411acbf5079"));
+                }
+                if read_dir_names_fd(dir_fd.as_raw_fd())? != *expected_names {
+                    bail!(LocalizedFileError("msg.325f8411acbf5079"));
+                }
+                for child in children {
+                    recheck_node(dir_fd.as_raw_fd(), child, cancel)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn unlink_node(parent_fd: RawFd, node: &VerifiedNode, cancel: &AtomicBool) -> Result<()> {
+        if cancel.load(Ordering::Relaxed) {
+            bail!(LocalizedFileError("msg.37f35410635b4fad"));
+        }
+        match node {
+            VerifiedNode::File { name, identity } => {
+                let st = fstatat_nofollow(parent_fd, name)?;
+                if (st.st_mode & libc::S_IFMT) != libc::S_IFREG
+                    || StatIdentity::from_stat(&st) != *identity
+                {
+                    bail!(LocalizedFileError("msg.325f8411acbf5079"));
+                }
+                if unsafe { libc::unlinkat(parent_fd, name.as_ptr(), 0) } != 0 {
+                    return Err(io::Error::last_os_error().into());
+                }
+                Ok(())
+            }
+            VerifiedNode::Dir {
+                name,
+                identity,
+                expected_names,
+                children,
+            } => {
+                let dir_fd = openat_nofollow(parent_fd, name, true)?;
+                let st = fstat_fd(dir_fd.as_raw_fd())?;
+                if st.st_dev != identity.dev || st.st_ino != identity.ino {
+                    bail!(LocalizedFileError("msg.325f8411acbf5079"));
+                }
+                if read_dir_names_fd(dir_fd.as_raw_fd())? != *expected_names {
+                    bail!(LocalizedFileError("msg.325f8411acbf5079"));
+                }
+                for child in children {
+                    unlink_node(dir_fd.as_raw_fd(), child, cancel)?;
+                }
+                drop(dir_fd);
+                if unsafe { libc::unlinkat(parent_fd, name.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
+                    return Err(io::Error::last_os_error().into());
+                }
+                Ok(())
+            }
+        }
+    }
+
+    let file_name = source
+        .file_name()
+        .context(LocalizedFileError("msg.64f23bb721a1b2b4"))?;
+    let parent_path = match source.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let parent_cstr = path_to_cstring(parent_path.as_os_str())?;
+    let raw_parent = unsafe {
+        libc::open(
+            parent_cstr.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if raw_parent < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    let parent_fd = unsafe { OwnedFd::from_raw_fd(raw_parent) };
+
+    let tree = verify_node(parent_fd.as_raw_fd(), file_name, staged, cancel, 0)?;
+    
+    recheck_node(parent_fd.as_raw_fd(), &tree, cancel)?;
+    unlink_node(parent_fd.as_raw_fd(), &tree, cancel)?;
+    Ok(())
+}
+
+#[cfg(not(any(windows, unix)))]
 pub(crate) fn remove_verified_local(
     source: &Path,
     staged: &Path,

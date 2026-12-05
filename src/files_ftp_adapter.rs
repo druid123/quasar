@@ -210,6 +210,19 @@ fn download(
         if let Some(total) = directory_size(connection, remote, request, send, stop, 0)? {
             send.send(sftp::Event::TransferSize { id: request.id, total })?;
         }
+    } else if let Ok((parent, name)) = split(remote) {
+        if let Ok((_, items)) = list(connection, &parent, request, send, stop) {
+            if let Some(total) = items
+                .iter()
+                .find(|entry| entry.name == name)
+                .and_then(|entry| entry.size)
+            {
+                send.send(sftp::Event::TransferSize {
+                    id: request.id,
+                    total,
+                })?;
+            }
+        }
     }
     let name = cd_parent(connection, remote, request, send, stop)?;
     action(
@@ -260,10 +273,11 @@ fn upload(
     send: &sftp::EventSender,
     stop: &AtomicBool,
 ) -> Result<()> {
-    if overwrite {
-        let total = crate::file_ops::local_copy_size(&local, &|| cancelled(stop, request), 0)?;
-        send.send(sftp::Event::TransferSize { id: request.id, total })?;
-    }
+    let total = crate::file_ops::local_copy_size(&local, &|| cancelled(stop, request), 0)?;
+    send.send(sftp::Event::TransferSize {
+        id: request.id,
+        total,
+    })?;
     let name = cd_parent(connection, remote, request, send, stop)?;
     action(
         connection,
@@ -434,25 +448,96 @@ fn execute(
         Operation::Rename { from, to } => {
             let (parent, name) = split(from)?;
             let (destination, new_name) = split(to)?;
-            ensure!(
-                parent == destination,
-                crate::file_ops::LocalizedFileError("msg.ffb9d8fcf3e873f4")
-            );
-            let (_, items) = list(connection, &parent, request, send, stop)?;
-            ensure!(
-                !items.iter().any(|e| e.name == new_name),
-                crate::file_ops::LocalizedFileError("msg.b4be0c8928aa4f2f")
-            );
-            action(
-                connection,
-                ftp::Action::Rename {
-                    from: name,
-                    to: new_name,
-                },
-                request,
-                send,
-                stop,
-            )?;
+            if parent == destination {
+                let (_, items) = list(connection, &parent, request, send, stop)?;
+                ensure!(
+                    !items.iter().any(|e| e.name == new_name),
+                    crate::file_ops::LocalizedFileError("msg.b4be0c8928aa4f2f")
+                );
+                action(
+                    connection,
+                    ftp::Action::Rename {
+                        from: name,
+                        to: new_name,
+                    },
+                    request,
+                    send,
+                    stop,
+                )?;
+            } else {
+                let from_trimmed = from.trim_end_matches('/');
+                ensure!(
+                    destination != from_trimmed
+                        && !destination.starts_with(&format!("{from_trimmed}/")),
+                    crate::file_ops::LocalizedFileError("msg.a4158a9a7f9da8fc")
+                );
+                let (_, source_items) = list(connection, &parent, request, send, stop)?;
+                let source_entry = source_items
+                    .iter()
+                    .find(|e| e.name == name)
+                    .cloned()
+                    .context(crate::file_ops::LocalizedFileError("msg.43e1e0bafbc16b49"))?;
+                ensure!(
+                    source_entry.directory || source_entry.regular,
+                    crate::file_ops::LocalizedFileError("msg.af6f902e0515b407")
+                );
+                let (_, dest_items) = list(connection, &destination, request, send, stop)?;
+                ensure!(
+                    !dest_items.iter().any(|e| e.name == new_name),
+                    crate::file_ops::LocalizedFileError("msg.b4be0c8928aa4f2f")
+                );
+                let temp = tempfile::tempdir()?;
+                let staged = temp.path().join("staged-move");
+                download(
+                    connection,
+                    from,
+                    staged.clone(),
+                    source_entry.directory,
+                    false,
+                    false,
+                    request,
+                    send,
+                    stop,
+                )?;
+                upload(
+                    connection,
+                    staged.clone(),
+                    to,
+                    source_entry.directory,
+                    true,
+                    false,
+                    request,
+                    send,
+                    stop,
+                )?;
+                let checked = temp.path().join("verified-move");
+                download(
+                    connection,
+                    from,
+                    checked.clone(),
+                    source_entry.directory,
+                    false,
+                    false,
+                    request,
+                    send,
+                    stop,
+                )?;
+                crate::file_ops::verify_same_tree(&checked, &staged, &request.cancel)?;
+                ensure!(
+                    !cancelled(stop, request),
+                    crate::file_ops::LocalizedFileError("msg.37f35410635b4fad")
+                );
+                remove(
+                    connection,
+                    from,
+                    source_entry.directory,
+                    source_entry.directory,
+                    0,
+                    request,
+                    send,
+                    stop,
+                )?;
+            }
         }
         Operation::RemoveVerified {
             path,

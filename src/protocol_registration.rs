@@ -175,7 +175,7 @@ fn system_powershell() -> Result<std::path::PathBuf> {
 }
 
 #[cfg(windows)]
-fn run_with_timeout(
+pub(crate) fn run_with_timeout(
     command: &mut std::process::Command,
     timeout: std::time::Duration,
 ) -> Result<std::process::ExitStatus> {

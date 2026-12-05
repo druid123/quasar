@@ -209,7 +209,7 @@ impl Manager {
                     crate::ui_widgets::right_actions(ui, |ui| {
                         if ui
                             .add_enabled(
-                                parse_mac(&self.mac).is_ok()
+                                parse_mac(self.mac.trim()).is_ok()
                                     && self
                                         .broadcast
                                         .trim()
@@ -244,6 +244,7 @@ impl Manager {
 }
 
 fn parse_mac(value: &str) -> Result<[u8; 6]> {
+    let value = value.trim();
     let compact = if value.contains(':') || value.contains('-') {
         let separator = if value.contains(':') { ':' } else { '-' };
         let parts: Vec<_> = value.split(separator).collect();

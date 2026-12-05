@@ -2168,6 +2168,66 @@ impl Client {
         self.remote_windows = windows;
     }
 
+    fn tab_label(&self) -> String {
+        if self.certificate.is_some() {
+            format!(
+                "{} · {}",
+                self.name,
+                crate::i18n::text("msg.43126f8b82d3ea99")
+            )
+        } else {
+            self.name.clone()
+        }
+    }
+
+    fn shown_error_text(&self) -> Option<String> {
+        if self.error.is_empty() {
+            return None;
+        }
+        if let Some((_, stage, _)) = self
+            .connection_error
+            .as_ref()
+            .filter(|(original, _, _)| original == &self.error)
+        {
+            return Some(crate::i18n::text(stage).into());
+        }
+        let shown_error = self
+            .logon_error
+            .as_ref()
+            .filter(|(original, _)| original == &self.error)
+            .map(|(_, info)| crate::tr_format!("msg.402ab1bbbae70c2b", info = info))
+            .or_else(|| {
+                self.detail_error
+                    .as_ref()
+                    .filter(|(original, _)| original == &self.error)
+                    .map(|(_, error)| format!("{error:#}"))
+            })
+            .or_else(|| {
+                self.fault_error
+                    .as_ref()
+                    .filter(|(original, _)| original == &self.error)
+                    .map(|(_, fault)| fault.display())
+            })
+            .unwrap_or_else(|| self.error.clone());
+        Some(crate::connection_errors::describe("RDP", &shown_error))
+    }
+
+    fn cancel_credentials_modal(&mut self) {
+        self.credentials_modal_open = false;
+        self.credentials.zeroize();
+        self.vault_credentials = false;
+        self.smartcard_pin.zeroize();
+        self.gateway_smartcard_pin.zeroize();
+        #[cfg(windows)]
+        {
+            self.camera_grant = None;
+            self.webauthn_grant = false;
+            self.webauthn_parent_hwnd = None;
+            self.usb_grant = false;
+        }
+        self.location.revoke();
+    }
+
     fn show_credentials_modal(&mut self, ctx: &egui::Context) {
         if !self.credentials_modal_open
             || self.connection.is_some()
@@ -2256,6 +2316,10 @@ impl Client {
                         "msg.bc9e66f0eb3338e8"
                     },
                 ));
+                if let Some(error) = self.shown_error_text() {
+                    ui.add_space(4.);
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                }
                 crate::ui_widgets::dialog_actions(ui, |ui| {
                     cancel = ui.button(crate::i18n::text("msg.8fbe9b75cbdfbfa6")).clicked();
                     if crate::ui_widgets::primary_action(
@@ -2278,7 +2342,7 @@ impl Client {
                 Err(error) => self.set_error_detail(error),
             }
         } else if !open || cancel {
-            self.credentials_modal_open = false;
+            self.cancel_credentials_modal();
         }
     }
 
@@ -2442,16 +2506,7 @@ impl Client {
                     )
                     .clicked()
                     {
-                        let needs_prompt = self.profile.smartcard_login
-                            || self.profile.uses_gateway_smartcard()
-                            || (self.profile.vmconnect.is_none()
-                                && self.profile.requires_password()
-                                && self.credentials.password.is_empty())
-                            || (self.profile.gateway_mode != GatewayMode::Disabled
-                                && !self.profile.gateway_same_account
-                                && !self.profile.uses_gateway_smartcard()
-                                && self.credentials.gateway_password.is_empty());
-                        if needs_prompt {
+                        if self.profile.needs_credentials_prompt(&self.credentials) {
                             self.credentials_modal_open = true;
                         } else {
                             #[cfg(windows)]
@@ -2534,36 +2589,10 @@ impl Client {
             self.answer_certificate(decision);
             ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
         }
-        let shown_error = self
-            .logon_error
-            .as_ref()
-            .filter(|(original, _)| original == &self.error)
-            .map(|(_, info)| crate::tr_format!("msg.402ab1bbbae70c2b", info = info))
-            .or_else(|| {
-                self.detail_error
-                    .as_ref()
-                    .filter(|(original, _)| original == &self.error)
-                    .map(|(_, error)| format!("{error:#}"))
-            })
-            .or_else(|| {
-                self.fault_error
-                    .as_ref()
-                    .filter(|(original, _)| original == &self.error)
-                    .map(|(_, fault)| fault.display())
-            })
-            .unwrap_or_else(|| self.error.clone());
-        if let Some((_, stage, _)) = self
-            .connection_error
-            .as_ref()
-            .filter(|(original, _, _)| original == &self.error)
-        {
-            crate::ui_widgets::error_notification(ui, crate::i18n::text(stage));
-        } else {
-            crate::ui_widgets::error_notification(
-                ui,
-                &crate::connection_errors::describe("RDP", &shown_error),
-            );
-        }
+        crate::ui_widgets::error_notification(
+            ui,
+            self.shown_error_text().as_deref().unwrap_or(""),
+        );
     }
 
     fn answer_certificate(&mut self, decision: Trust) {
@@ -3149,6 +3178,7 @@ pub struct Manager {
     vmconnect_draft: (String, crate::rdp_vmconnect::VmConnectMode),
     credentials: vault::Credentials,
     vault_credentials: bool,
+    auto_requested_key: Option<String>,
     credential_save: vault::CredentialSaveDraft,
     connect_saved_requested: bool,
     trace_saved_requested: bool,
@@ -3195,6 +3225,7 @@ pub struct Manager {
 impl Manager {
     pub(crate) const WINDOW_TITLE: &'static str = "msg.5867151da671a6b7";
     const SETTINGS_WINDOW_ID: &'static str = "rdp-connection-settings";
+    const RECOVERY_WINDOW_ID: &'static str = "rdp-workspace-recovery";
 
     pub(crate) fn focus_window(ctx: &egui::Context) {
         crate::ui_dialogs::Window::new(Self::WINDOW_TITLE).focus_existing(ctx);
@@ -3298,6 +3329,7 @@ impl Manager {
             vmconnect_draft: (String::new(), crate::rdp_vmconnect::VmConnectMode::Enhanced),
             credentials: vault::Credentials::default(),
             vault_credentials: false,
+            auto_requested_key: None,
             credential_save: Default::default(),
             connect_saved_requested: false,
             trace_saved_requested: false,
@@ -3580,11 +3612,12 @@ impl Manager {
     pub(crate) fn open_connection_form(&mut self, ctx: &egui::Context) {
         self.visible = true;
         self.settings_visible = true;
-        if !self.workspace_snapshot.is_blocked() {
-            crate::ui_dialogs::focus_existing_dialog(ctx, egui::Id::new(Self::SETTINGS_WINDOW_ID));
+        let id = if self.workspace_snapshot.is_blocked() {
+            Self::RECOVERY_WINDOW_ID
         } else {
-            Self::focus_window(ctx);
-        }
+            Self::SETTINGS_WINDOW_ID
+        };
+        crate::ui_dialogs::focus_existing_dialog(ctx, egui::Id::new(id));
     }
 
     pub(crate) fn saved_launch_pending(&self) -> bool {
@@ -3610,11 +3643,7 @@ impl Manager {
         self.saved_epoch = vault.cancellation_epoch();
         self.connect_saved_requested = true;
         self.connect_saved_key = self.draft.credential_key();
-        let uses_vault_password = self.draft.vmconnect.is_none()
-            && (!self.draft.smartcard_login
-                || (self.draft.gateway_mode != GatewayMode::Disabled
-                    && !self.draft.gateway_same_account
-                    && !self.draft.uses_gateway_smartcard()));
+        let uses_vault_password = self.draft.uses_vault_password();
         self.saved_waiting = uses_vault_password
             && self.credentials.password.is_empty()
             && self.credentials.gateway_password.is_empty()
@@ -3631,6 +3660,9 @@ impl Manager {
             {
                 self.credentials.zeroize();
                 self.credentials = credentials.clone();
+                if self.draft.smartcard_login {
+                    self.credentials.password.zeroize();
+                }
                 if self.draft.uses_gateway_smartcard() {
                     self.credentials.gateway_password.zeroize();
                 }
@@ -3653,6 +3685,9 @@ impl Manager {
             }
             client.credentials.zeroize();
             client.credentials = credentials.clone();
+            if client.profile.smartcard_login {
+                client.credentials.password.zeroize();
+            }
             if client.profile.uses_gateway_smartcard() {
                 client.credentials.gateway_password.zeroize();
             }
@@ -3665,6 +3700,7 @@ impl Manager {
     }
 
     pub fn clear_saved_credentials(&mut self) {
+        self.auto_requested_key = None;
         if self.vault_credentials {
             self.credentials.zeroize();
             self.vault_credentials = false;
@@ -4944,7 +4980,6 @@ impl Manager {
             if let Err(error) = self.save_named_profile() {
                 self.set_error_detail(error);
             } else {
-                self.settings_visible = false;
                 #[cfg(windows)]
                 {
                     let camera = if mode == Mode::Camera {
@@ -5084,7 +5119,6 @@ impl Manager {
         } else {
             let credentials = std::mem::take(&mut self.credentials);
             let vault_credentials = std::mem::take(&mut self.vault_credentials);
-            self.credential_save.changed();
             let mut client = Client::detached(self.next_id, &self.draft);
             client.trace = trace;
             #[cfg(windows)]
@@ -5099,21 +5133,28 @@ impl Manager {
             }
             client.credentials = credentials;
             client.vault_credentials = vault_credentials;
-            let launch = if self.draft.smartcard_login || self.draft.uses_gateway_smartcard() {
+            let launch = if self.draft.needs_credentials_prompt(&client.credentials) {
                 client.credentials_modal_open = true;
-                self.draft.validate()
-            } else if self.draft.requires_password() && client.credentials.password.is_empty() {
-                client.credentials_modal_open = true;
+                let missing_password = self.draft.requires_password()
+                    && client.credentials.password.is_empty();
+                let missing_gateway_password = self.draft.requires_gateway_password()
+                    && client.credentials.gateway_password.is_empty();
                 self.draft.validate().map(|()| {
-                    client.set_error_detail(
-                        crate::rdp_transport::RdpText("msg.451db1a741922100").into(),
-                    );
+                    if !self.draft.smartcard_login
+                        && !self.draft.uses_gateway_smartcard()
+                        && (missing_password || missing_gateway_password)
+                    {
+                        client.set_error_detail(
+                            crate::rdp_transport::RdpText("msg.451db1a741922100").into(),
+                        );
+                    }
                 })
             } else {
                 client.connect()
             };
             match launch {
                 Ok(()) => {
+                    self.credential_save.changed();
                     if let Some(previous) = self.clients.get_mut(self.selected) {
                         previous.release();
                     }
@@ -5125,10 +5166,15 @@ impl Manager {
                     self.newly_opened_client = Some(id);
                     self.next_id += 1;
                     self.settings_visible = false;
+                    self.reset_settings_form_state();
                     self.error.clear();
                     self.persist();
                 }
-                Err(error) => self.set_error_detail(error),
+                Err(error) => {
+                    self.credentials = std::mem::take(&mut client.credentials);
+                    self.vault_credentials = client.vault_credentials;
+                    self.set_error_detail(error);
+                }
             }
         }
     }
@@ -5150,16 +5196,11 @@ impl Manager {
         self.clients
             .iter()
             .map(|client| {
-                let label = if client.certificate.is_some() {
-                    format!(
-                        "{} · {}",
-                        client.name,
-                        crate::i18n::text("msg.43126f8b82d3ea99")
-                    )
-                } else {
-                    client.name.clone()
-                };
-                (client.id, label, !client.connected && client.connection.is_none())
+                (
+                    client.id,
+                    client.tab_label(),
+                    !client.connected && client.connection.is_none(),
+                )
             })
             .collect()
     }
@@ -5316,6 +5357,72 @@ impl Manager {
         true
     }
 
+    fn maybe_request_draft_credentials(&mut self, vault: &mut vault::Manager, form_visible: bool) {
+        if !form_visible || !vault.available() {
+            self.auto_requested_key = None;
+            return;
+        }
+        if self.connect_saved_requested
+            || !self.draft.uses_vault_password()
+            || !self.credentials.password.is_empty()
+            || !self.credentials.gateway_password.is_empty()
+        {
+            return;
+        }
+        let key = self.draft.credential_key();
+        if self.auto_requested_key.as_deref() == Some(key.as_str()) {
+            return;
+        }
+        if vault.has_key(&key) {
+            self.auto_requested_key = Some(key.clone());
+            vault.request_key(key);
+        }
+    }
+
+    fn show_workspace_recovery(&mut self, ui: &mut egui::Ui) {
+        for client in &mut self.clients {
+            client.release();
+        }
+        let error = self
+            .own_error
+            .as_ref()
+            .filter(|(original, _)| original == &self.error)
+            .map(|(_, kind)| kind.display())
+            .unwrap_or_else(|| self.error.clone());
+        ui.add(egui::Label::new(error).wrap());
+        let (reset, reload) = crate::ui_widgets::snapshot_recovery_actions(ui);
+        if reset {
+            self.persist_mode(true);
+        }
+        if reload {
+            self.reload_merge_workspace();
+        }
+    }
+
+    fn reset_settings_form_state(&mut self) {
+        self.credentials.zeroize();
+        self.vault_credentials = false;
+        self.credential_save.changed();
+        self.auto_requested_key = None;
+        self.cloud_launch.dismiss();
+        self.clean_path_dialog.close();
+        #[cfg(windows)]
+        {
+            self.entra_dialog.close();
+            self.restricted_admin_dialog.close();
+            self.camera_picker = Default::default();
+            self.local_monitors = None;
+        }
+        self.nla_disable_confirmation = None;
+        self.rdp_file_request = None;
+        self.rdp_file_picker = None;
+        self.rdp_file_job = None;
+        self.folder_picker = None;
+        self.folder_picker_request = None;
+        #[cfg(any(windows, target_os = "linux"))]
+        self.folder_preview.clear();
+    }
+
     pub(crate) fn show_modals_and_background(
         &mut self,
         ctx: &egui::Context,
@@ -5376,15 +5483,10 @@ impl Manager {
                 self.folder_picker = None;
             }
         }
-        if !self.connect_saved_requested
-            && self.draft.vmconnect.is_none()
-            && self.credentials.password.is_empty()
-            && self.credentials.gateway_password.is_empty()
-            && vault.available()
-            && vault.has_key(&self.draft.credential_key())
-        {
-            vault.request_key(self.draft.credential_key());
-        }
+        self.maybe_request_draft_credentials(
+            vault,
+            self.settings_visible && self.visible && !self.workspace_snapshot.is_blocked(),
+        );
         self.update_vault_owner(ctx, vault);
         if self.connect_saved_requested {
             if self.saved_epoch != vault.cancellation_epoch()
@@ -5411,31 +5513,29 @@ impl Manager {
         if let Some(client) = self.clients.get_mut(self.selected) {
             client.show_credentials_modal(ctx);
         }
-        if self.settings_visible && !self.workspace_snapshot.is_blocked() {
+        if self.settings_visible {
             let mut settings_open = true;
-            crate::ui_dialogs::Window::new(Self::WINDOW_TITLE)
-                .id(egui::Id::new(Self::SETTINGS_WINDOW_ID))
-                .owner_modal(true)
-                .default_size([1050., 710.])
-                .open(&mut settings_open)
-                .show(ctx, |ui| self.connection_setup(ui, vault));
+            if self.workspace_snapshot.is_blocked() {
+                crate::ui_dialogs::Window::new(Self::WINDOW_TITLE)
+                    .id(egui::Id::new(Self::RECOVERY_WINDOW_ID))
+                    .owner_modal(true)
+                    .default_size([520., 220.])
+                    .open(&mut settings_open)
+                    .show(ctx, |ui| self.show_workspace_recovery(ui));
+            } else {
+                crate::ui_dialogs::Window::new(Self::WINDOW_TITLE)
+                    .id(egui::Id::new(Self::SETTINGS_WINDOW_ID))
+                    .owner_modal(true)
+                    .default_size([1050., 710.])
+                    .open(&mut settings_open)
+                    .show(ctx, |ui| self.connection_setup(ui, vault));
+            }
             self.settings_visible &= settings_open;
-            if !settings_open {
-                self.cloud_launch.dismiss();
-                self.clean_path_dialog.close();
-                #[cfg(windows)]
-                {
-                    self.entra_dialog.close();
-                    self.restricted_admin_dialog.close();
-                }
-                #[cfg(windows)]
-                {
-                    self.camera_picker = Default::default();
-                }
-                self.nla_disable_confirmation = None;
+            if !self.settings_visible {
+                self.reset_settings_form_state();
             }
         }
-        if self.settings_visible {
+        if self.settings_visible && !self.workspace_snapshot.is_blocked() {
             if let Some((viewport, export)) = self.rdp_file_request.take() {
                 if let (Some(owner), Some(broker)) = (
                     crate::ui_dialogs::owner_identity(ctx, viewport),
@@ -5475,7 +5575,11 @@ impl Manager {
             }
         }
         self.clean_path_dialog.drive_picker(ctx, broker.as_deref_mut());
-        if let Some((viewport, target)) = self.folder_picker_request.take().filter(|_| self.settings_visible) {
+        if let Some((viewport, target)) = self
+            .folder_picker_request
+            .take()
+            .filter(|_| self.settings_visible && !self.workspace_snapshot.is_blocked())
+        {
             if let (Some(owner), Some(broker)) =
                 (crate::ui_dialogs::owner_identity(ctx, viewport), broker)
             {
@@ -5623,15 +5727,7 @@ impl Manager {
                 self.folder_picker = None;
             }
         }
-        if !self.connect_saved_requested
-            && self.draft.vmconnect.is_none()
-            && self.credentials.password.is_empty()
-            && self.credentials.gateway_password.is_empty()
-            && vault.available()
-            && vault.has_key(&self.draft.credential_key())
-        {
-            vault.request_key(self.draft.credential_key());
-        }
+        self.maybe_request_draft_credentials(vault, self.connection_form_visible());
         self.update_vault_owner(ctx, vault);
         if self.connect_saved_requested {
             if self.saved_epoch != vault.cancellation_epoch()
@@ -5754,23 +5850,7 @@ impl Manager {
                 }
             }
             if self.workspace_snapshot.is_blocked() {
-                for client in &mut self.clients {
-                    client.release();
-                }
-                let error = self
-                    .own_error
-                    .as_ref()
-                    .filter(|(original, _)| original == &self.error)
-                    .map(|(_, kind)| kind.display())
-                    .unwrap_or_else(|| self.error.clone());
-                ui.add(egui::Label::new(error).wrap());
-                let (reset, reload) = crate::ui_widgets::snapshot_recovery_actions(ui);
-                if reset {
-                    self.persist_mode(true);
-                }
-                if reload {
-                    self.reload_merge_workspace();
-                }
+                self.show_workspace_recovery(ui);
                 return;
             }
 
@@ -5830,15 +5910,7 @@ impl Manager {
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         for (index, client) in self.clients.iter().enumerate() {
-                            let label = if client.certificate.is_some() {
-                                format!(
-                                    "{} В· {}",
-                                    client.name,
-                                    crate::i18n::text("msg.43126f8b82d3ea99")
-                                )
-                            } else {
-                                client.name.clone()
-                            };
+                            let label = client.tab_label();
                             if ui.selectable_label(index == self.selected, label).clicked() {
                                 select = Some(index);
                             }
@@ -6219,6 +6291,8 @@ crate::saved_profile_manager!(
     },
     profile
 );
+
+
 
 
 

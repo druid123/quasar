@@ -173,7 +173,13 @@ fn remove_owned(path: &Path, identity: [u64; 3], digest: Option<[u8; 32]>) -> Re
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    let mut file = options.open(path)?;
+    let mut file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        #[cfg(unix)]
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
     if !is_regular(&file.metadata()?) || file_identity(&file)? != identity {
         return Ok(());
     }
@@ -223,15 +229,25 @@ fn file_identity(file: &File) -> std::io::Result<[u64; 3]> {
     Ok([u64::from(info.dwVolumeSerialNumber), index, created])
 }
 
+#[cfg(any(unix, test))]
+fn unix_created_stamp(created: std::io::Result<std::time::SystemTime>) -> std::io::Result<u64> {
+    match created {
+        Ok(time) => {
+            let duration = time
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(std::io::Error::other)?;
+            u64::try_from(duration.as_nanos()).map_err(std::io::Error::other)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::Unsupported => Ok(0),
+        Err(error) => Err(error),
+    }
+}
+
 #[cfg(unix)]
 fn file_identity(file: &File) -> std::io::Result<[u64; 3]> {
     use std::os::unix::fs::MetadataExt;
     let metadata = file.metadata()?;
-    let created = metadata
-        .created()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(std::io::Error::other)?;
-    let created = u64::try_from(created.as_nanos()).map_err(std::io::Error::other)?;
+    let created = unix_created_stamp(metadata.created())?;
     Ok([metadata.dev(), metadata.ino(), created])
 }
 
@@ -261,10 +277,46 @@ fn remove_file_handle(_: &Path, file: &File) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
 fn remove_file_handle(path: &Path, file: &File) -> Result<()> {
-    if same_file::Handle::from_file(file.try_clone()?)? == same_file::Handle::from_path(path)? {
-        std::fs::remove_file(path)?;
+    use std::os::unix::fs::MetadataExt;
+    let path_meta = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    if !is_regular(&path_meta) {
+        return Ok(());
+    }
+    let file_meta = file.metadata()?;
+    if path_meta.dev() == file_meta.dev() && path_meta.ino() == file_meta.ino() {
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
     }
     Ok(())
 }
+
+#[cfg(not(any(windows, unix)))]
+fn remove_file_handle(path: &Path, file: &File) -> Result<()> {
+    let path_meta = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    if !is_regular(&path_meta) {
+        return Ok(());
+    }
+    if same_file::Handle::from_file(file.try_clone()?)? == same_file::Handle::from_path(path)? {
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+

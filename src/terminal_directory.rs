@@ -122,17 +122,46 @@ pub fn banner_prefers_plain_shell(banner: Option<&str>) -> bool {
         || lower.contains("junos")
 }
 
+pub fn generate_session_nonce() -> String {
+    use rand_core::RngCore;
+    use std::fmt::Write;
+    let mut bytes = [0u8; 16];
+    rand_core::OsRng.fill_bytes(&mut bytes);
+    let mut hex = String::with_capacity(32);
+    for byte in bytes {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
 pub fn shell_command() -> String {
+    shell_command_with_nonce("")
+}
+
+pub fn shell_command_with_nonce(nonce: &str) -> String {
     let start = BASH_HOOK
         .find("__codebase_report_pwd()")
         .expect("Bash reporter");
     let end = BASH_HOOK
         .find("    if [[ $(declare -p PROMPT_COMMAND")
         .expect("Bash reporter registration");
-    let reporter = format!(
-        "{}; __codebase_report_pwd; __codebase_report_session",
-        BASH_HOOK[start..end].trim_end()
-    );
+    let mut body = BASH_HOOK[start..end].trim_end().to_owned();
+    if !nonce.is_empty() && nonce.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        body = body
+            .replace(
+                r"printf '\033]777;batat-history;%s\007'",
+                &format!(r"printf '\033]777;batat-history;{nonce};%s\007'"),
+            )
+            .replace(
+                r"printf '\033]777;batat-stats;%s,%s,%s,%s,%s,%s,%s,%s\007'",
+                &format!(r"printf '\033]777;batat-stats;{nonce};%s,%s,%s,%s,%s,%s,%s,%s\007'"),
+            )
+            .replace(
+                r"printf '\033]777;batat-prompt;1\007'",
+                &format!(r"printf '\033]777;batat-prompt;{nonce};1\007'"),
+            );
+    }
+    let reporter = format!("{body}; __codebase_report_pwd; __codebase_report_session");
     let quote = |text: &str| format!("'{}'", text.replace("'", "'\"'\"'"));
     let motd = "if [ -r /run/motd.dynamic ]; then cat /run/motd.dynamic; elif [ -r /etc/motd ]; then cat /etc/motd; fi";
     format!("{motd}\ncase \"${{SHELL##*/}}\" in\nbash) PROMPT_COMMAND=\"${{PROMPT_COMMAND:+$PROMPT_COMMAND; }}\"{}; export PROMPT_COMMAND; exec \"$SHELL\" --login -i ;;\nfish) exec \"$SHELL\" --login --interactive --init-command {} ;;\n*) exec \"${{SHELL:-/bin/sh}}\" -il ;;\nesac", quote(&reporter), quote(FISH_HOOK))
@@ -164,6 +193,22 @@ impl Directory {
                 ..OscDirectory::default()
             },
         }
+    }
+
+    pub fn with_nonce(profile: Session, nonce: String) -> Self {
+        let mut directory = Self::new(profile);
+        directory.set_session_nonce(nonce);
+        directory
+    }
+
+    pub fn set_session_nonce(&mut self, nonce: String) {
+        if !nonce.is_empty() && nonce.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            self.state.session_nonce = Some(nonce);
+        }
+    }
+
+    pub fn session_nonce(&self) -> Option<&str> {
+        self.state.session_nonce.as_deref()
     }
 
     pub fn feed(&mut self, bytes: &[u8]) {
@@ -230,6 +275,9 @@ struct OscDirectory {
     history: std::collections::VecDeque<String>,
     history_limit: usize,
     history_key: Option<String>,
+    session_nonce: Option<String>,
+    history_rate_window: Option<std::time::Instant>,
+    history_rate_count: u16,
     prompt_revision: u64,
     metrics: Metrics,
     cpu_previous: Option<(u64, u64)>,
@@ -240,16 +288,15 @@ struct OscDirectory {
 impl vte::Perform for OscDirectory {
     fn osc_dispatch(&mut self, params: &[&[u8]], bell_terminated: bool) {
         self.pending = None;
+        if let [number, kind, nonce, payload] = params {
+            if *number == b"777" && bell_terminated && self.matches_nonce(nonce) {
+                self.dispatch_osc777(kind, payload);
+            }
+            return;
+        }
         if let [number, kind, payload] = params {
-            if *number == b"777" && bell_terminated {
-                match *kind {
-                    b"batat-history" => self.record_history(payload),
-                    b"batat-stats" => self.record_metrics(payload),
-                    b"batat-prompt" if *payload == b"1" => {
-                        self.prompt_revision = self.prompt_revision.wrapping_add(1);
-                    }
-                    _ => {}
-                }
+            if *number == b"777" && bell_terminated && self.session_nonce.is_none() {
+                self.dispatch_osc777(kind, payload);
             }
             return;
         }
@@ -288,6 +335,42 @@ impl vte::Perform for OscDirectory {
 }
 
 impl OscDirectory {
+    fn matches_nonce(&self, candidate: &[u8]) -> bool {
+        use subtle::ConstantTimeEq;
+        let Some(expected) = self.session_nonce.as_deref() else {
+            return false;
+        };
+        let expected = expected.as_bytes();
+        expected.len() == candidate.len() && bool::from(expected.ct_eq(candidate))
+    }
+
+    fn dispatch_osc777(&mut self, kind: &[u8], payload: &[u8]) {
+        match kind {
+            b"batat-history" => self.record_history(payload),
+            b"batat-stats" => self.record_metrics(payload),
+            b"batat-prompt" if payload == b"1" => {
+                self.prompt_revision = self.prompt_revision.wrapping_add(1);
+            }
+            _ => {}
+        }
+    }
+
+    fn allow_osc_history_event(&mut self) -> bool {
+        let now = std::time::Instant::now();
+        let reset = self
+            .history_rate_window
+            .is_none_or(|start| now.saturating_duration_since(start) >= std::time::Duration::from_secs(1));
+        if reset {
+            self.history_rate_window = Some(now);
+            self.history_rate_count = 0;
+        }
+        if self.history_rate_count >= HISTORY_OSC_RATE_LIMIT_PER_SEC {
+            return false;
+        }
+        self.history_rate_count += 1;
+        true
+    }
+
     fn record_metrics(&mut self, payload: &[u8]) {
         self.metrics = Metrics::parse(payload);
         let current = self.metrics.cpu_ticks;
@@ -309,6 +392,9 @@ impl OscDirectory {
     }
 
     fn record_history(&mut self, bytes: &[u8]) {
+        if !self.allow_osc_history_event() {
+            return;
+        }
         if bytes.is_empty() || bytes.len() > 4096 || bytes.len() % 2 != 0 {
             return;
         }
@@ -355,18 +441,161 @@ impl OscDirectory {
 const HISTORY_FILE: &str = "ssh-command-history.json";
 const HISTORY_MAX_HOSTS: usize = 200;
 const HISTORY_MAX_PER_HOST: usize = 500;
+const HISTORY_OSC_RATE_LIMIT_PER_SEC: u16 = 64;
+const HISTORY_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(250);
 type History = std::collections::BTreeMap<String, Vec<String>>;
 
-#[cfg(not(test))]
-enum HistoryWrite {
-    Update(String, Vec<String>),
-    Flush(std::sync::mpsc::Sender<()>),
+enum PendingUpdate {
+    Merge(Vec<String>),
+    Replace(Vec<String>),
+}
+
+#[derive(Default)]
+struct PendingHistory {
+    updates: std::collections::HashMap<String, PendingUpdate>,
+    flush_waiters: Vec<std::sync::mpsc::Sender<()>>,
+    flush_requested: bool,
+    shutdown: bool,
+}
+
+struct HistoryBatcher {
+    pending: std::sync::Arc<(std::sync::Mutex<PendingHistory>, std::sync::Condvar)>,
+}
+
+impl HistoryBatcher {
+    fn spawn(
+        debounce: std::time::Duration,
+        mut persist: impl FnMut(std::collections::HashMap<String, PendingUpdate>) + Send + 'static,
+    ) -> Self {
+        let pending = std::sync::Arc::new((
+            std::sync::Mutex::new(PendingHistory::default()),
+            std::sync::Condvar::new(),
+        ));
+        let worker = std::sync::Arc::clone(&pending);
+        std::thread::spawn(move || loop {
+            let (batch, waiters, shutdown) = {
+                let mut guard = worker
+                    .0
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                while guard.updates.is_empty() && !guard.flush_requested && !guard.shutdown {
+                    guard = worker
+                        .1
+                        .wait(guard)
+                        .unwrap_or_else(|error| error.into_inner());
+                }
+                if !guard.flush_requested && !guard.shutdown && !debounce.is_zero() {
+                    let (updated, _) = worker
+                        .1
+                        .wait_timeout_while(guard, debounce, |state| {
+                            !state.flush_requested && !state.shutdown
+                        })
+                        .unwrap_or_else(|error| error.into_inner());
+                    guard = updated;
+                }
+                let batch = std::mem::take(&mut guard.updates);
+                let waiters = std::mem::take(&mut guard.flush_waiters);
+                let shutdown = guard.shutdown;
+                guard.flush_requested = false;
+                (batch, waiters, shutdown)
+            };
+            if !batch.is_empty() {
+                persist(batch);
+            }
+            for done in waiters {
+                let _ = done.send(());
+            }
+            if shutdown {
+                break;
+            }
+        });
+        Self { pending }
+    }
+
+    fn enqueue(&self, key: &str, items: &[String]) {
+        let mut guard = self
+            .pending
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if items.is_empty() {
+            guard
+                .updates
+                .insert(key.to_owned(), PendingUpdate::Replace(Vec::new()));
+        } else {
+            let prepend = |existing: &mut Vec<String>| {
+                let mut merged: Vec<String> =
+                    items.iter().take(HISTORY_MAX_PER_HOST).cloned().collect();
+                for older in existing.iter() {
+                    if merged.len() >= HISTORY_MAX_PER_HOST {
+                        break;
+                    }
+                    if !merged.contains(older) {
+                        merged.push(older.clone());
+                    }
+                }
+                *existing = merged;
+            };
+            match guard.updates.get_mut(key) {
+                Some(PendingUpdate::Merge(existing)) | Some(PendingUpdate::Replace(existing)) => {
+                    prepend(existing);
+                }
+                None => {
+                    guard.updates.insert(
+                        key.to_owned(),
+                        PendingUpdate::Merge(
+                            items.iter().take(HISTORY_MAX_PER_HOST).cloned().collect(),
+                        ),
+                    );
+                }
+            }
+            while guard.updates.len() > HISTORY_MAX_HOSTS {
+                let Some(other) = guard
+                    .updates
+                    .keys()
+                    .find(|candidate| candidate.as_str() != key)
+                    .cloned()
+                else {
+                    break;
+                };
+                guard.updates.remove(&other);
+            }
+        }
+        self.pending.1.notify_one();
+    }
+
+    fn flush(&self, timeout: std::time::Duration) -> bool {
+        let (done, receiver) = std::sync::mpsc::channel();
+        {
+            let mut guard = self
+                .pending
+                .0
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            guard.flush_waiters.push(done);
+            guard.flush_requested = true;
+            self.pending.1.notify_one();
+        }
+        receiver.recv_timeout(timeout).is_ok()
+    }
+}
+
+impl Drop for HistoryBatcher {
+    fn drop(&mut self) {
+        let mut guard = self
+            .pending
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        guard.shutdown = true;
+        self.pending.1.notify_one();
+    }
 }
 
 #[cfg(not(test))]
 struct HistoryStore {
     cache: std::sync::Mutex<History>,
-    writer: std::sync::mpsc::Sender<HistoryWrite>,
+    batcher: HistoryBatcher,
 }
 
 #[cfg(not(test))]
@@ -376,28 +605,15 @@ static HISTORY_STORE: std::sync::OnceLock<HistoryStore> = std::sync::OnceLock::n
 fn history_store() -> &'static HistoryStore {
     HISTORY_STORE.get_or_init(|| {
         let cache = std::sync::Mutex::new(crate::storage::load(HISTORY_FILE).unwrap_or_default());
-        let (writer, receiver) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            while let Ok(write) = receiver.recv() {
-                match write {
-                    HistoryWrite::Update(key, commands) => write_history(&key, &commands),
-                    HistoryWrite::Flush(done) => {
-                        let _ = done.send(());
-                    }
-                }
-            }
-        });
-        HistoryStore { cache, writer }
+        let batcher = HistoryBatcher::spawn(HISTORY_DEBOUNCE, write_history_batch);
+        HistoryStore { cache, batcher }
     })
 }
 
 pub(crate) fn flush_history() {
     #[cfg(not(test))]
     if let Some(store) = HISTORY_STORE.get() {
-        let (done, receiver) = std::sync::mpsc::channel();
-        if store.writer.send(HistoryWrite::Flush(done)).is_ok() {
-            let _ = receiver.recv_timeout(std::time::Duration::from_secs(3));
-        }
+        let _ = store.batcher.flush(std::time::Duration::from_secs(3));
     }
 }
 
@@ -448,24 +664,35 @@ fn save_persisted_history(key: &str, items: &[String]) {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         merge_history(&mut cache, key, items);
-        let _ = store
-            .writer
-            .send(HistoryWrite::Update(key.to_owned(), items.to_vec()));
+        store.batcher.enqueue(key, items);
     }
     
 }
 
-fn write_history(key: &str, items: &[String]) {
+#[cfg(not(test))]
+fn write_history_batch(batch: std::collections::HashMap<String, PendingUpdate>) {
     for _ in 0..3 {
         let (mut snapshot, result) = crate::storage::JsonSnapshot::load::<History>(HISTORY_FILE);
         let Ok(mut history) = result else { return };
-        merge_history(&mut history, key, items);
+        for (key, update) in &batch {
+            match update {
+                PendingUpdate::Merge(items) => merge_history(&mut history, key, items),
+                PendingUpdate::Replace(items) => {
+                    history.remove(key);
+                    if !items.is_empty() {
+                        merge_history(&mut history, key, items);
+                    }
+                }
+            }
+        }
         if snapshot.save(HISTORY_FILE, &history).is_ok() {
             return;
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
 }
+
+
 
 fn merge_history(map: &mut History, key: &str, items: &[String]) {
     if items.is_empty() {

@@ -13,7 +13,11 @@ use std::{
     io::Write,
     process::{Command, Stdio},
     rc::Rc,
-    sync::mpsc::{self, Receiver, Sender},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, Sender},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -388,8 +392,13 @@ fn latest_update() -> Result<Option<Release>> {
 async fn download(
     release: &Release,
     mut file: std::fs::File,
+    cancel: &AtomicBool,
     mut progress: impl FnMut(f32),
 ) -> Result<()> {
+    ensure!(
+        !cancel.load(Ordering::Relaxed),
+        crate::i18n::text(UPDATE_CANCELLED)
+    );
     let client = build_http_client(
         reqwest::Client::builder()
             .user_agent(concat!("QUASAR/", env!("QUASAR_RELEASE_VERSION")))
@@ -417,6 +426,10 @@ async fn download(
     )?;
     let mut response = client.get(&release.url).send().await?;
     ensure!(
+        !cancel.load(Ordering::Relaxed),
+        crate::i18n::text(UPDATE_CANCELLED)
+    );
+    ensure!(
         response.status().is_success(),
         crate::i18n::text("msg.fcfd897173c7ee76")
     );
@@ -424,6 +437,10 @@ async fn download(
     let mut hash = Sha256::new();
     let mut percent = 0;
     while let Some(chunk) = response.chunk().await? {
+        ensure!(
+            !cancel.load(Ordering::Relaxed),
+            crate::i18n::text(UPDATE_CANCELLED)
+        );
         received += chunk.len() as u64;
         ensure!(
             received <= release.size,
@@ -438,6 +455,10 @@ async fn download(
         }
     }
     ensure!(
+        !cancel.load(Ordering::Relaxed),
+        crate::i18n::text(UPDATE_CANCELLED)
+    );
+    ensure!(
         received == release.size && format!("{:x}", hash.finalize()) == release.sha256,
         crate::i18n::text("msg.990e7529fcf7b0ea")
     );
@@ -450,6 +471,10 @@ struct Prepared {
     powershell: PathBuf,
     #[cfg(target_os = "linux")]
     target: String,
+    #[cfg(target_os = "linux")]
+    candidate_sha256: String,
+    #[cfg(target_os = "linux")]
+    recovery_sha256: String,
 }
 
 #[cfg(windows)]
@@ -496,7 +521,13 @@ impl Prepared {
         self.command("Install").spawn()?;
         #[cfg(target_os = "linux")]
         Command::new("/bin/sh")
-            .args(["update.sh", env!("QUASAR_RELEASE_VERSION"), &self.target])
+            .args([
+                "update.sh",
+                env!("QUASAR_RELEASE_VERSION"),
+                &self.target,
+                &self.candidate_sha256,
+                &self.recovery_sha256,
+            ])
             .current_dir(self.stage.path())
             .env_remove("QUASAR_UPDATE_FAILED")
             .env_remove("QUASAR_UPDATE_RECOVERY")
@@ -512,61 +543,109 @@ impl Prepared {
 
 
 
+fn rpm_signature_ok(status_ok: bool, output: &str) -> bool {
+    status_ok
+        && output.contains("signatures OK")
+        && !output.contains("NOT OK")
+        && !output.contains("MISSING KEYS")
+        && !output.contains("NOKEY")
+}
+
 fn prepare(
     release: &Release,
     portable: bool,
     ctx: &egui::Context,
     sender: &Sender<Event>,
+    cancel: &AtomicBool,
 ) -> Result<Prepared> {
-    let prepared = Prepared {
-        stage: tempfile::Builder::new()
-            .prefix("QUASAR-update-")
-            .tempdir()?,
+    ensure!(
+        !cancel.load(Ordering::Relaxed),
+        crate::i18n::text(UPDATE_CANCELLED)
+    );
+    let stage = tempfile::Builder::new()
+        .prefix("QUASAR-update-")
+        .tempdir()?;
+    #[cfg(windows)]
+    crate::ssh_server::protect_directory(stage.path())?;
+    let mut prepared = Prepared {
+        stage,
         #[cfg(windows)]
         powershell: powershell()?,
         #[cfg(target_os = "linux")]
         target: release.version.clone(),
+        #[cfg(target_os = "linux")]
+        candidate_sha256: release.sha256.clone(),
+        #[cfg(target_os = "linux")]
+        recovery_sha256: String::new(),
     };
     let dir = prepared.stage.path();
     #[cfg(windows)]
     let file = std::fs::File::create_new(dir.join("package.zip"))?;
     #[cfg(target_os = "linux")]
     let file = std::fs::File::create_new(dir.join("candidate.rpm"))?;
-    runtime()?.block_on(download(release, file, |fraction| {
+    runtime()?.block_on(download(release, file, cancel, |fraction| {
         publish(ctx, sender, Event::Progress(fraction));
     }))?;
+    ensure!(
+        !cancel.load(Ordering::Relaxed),
+        crate::i18n::text(UPDATE_CANCELLED)
+    );
     publish(ctx, sender, Event::Extracting);
     #[cfg(windows)]
-    prepare_windows(&prepared, release, portable)?;
+    prepare_windows(&prepared, release, portable, cancel)?;
     #[cfg(target_os = "linux")]
     {
         let _ = portable;
-        prepare_fedora(&prepared, release)?;
+        prepare_fedora(&mut prepared, release, cancel)?;
     }
+    ensure!(
+        !cancel.load(Ordering::Relaxed),
+        crate::i18n::text(UPDATE_CANCELLED)
+    );
     Ok(prepared)
 }
 
 #[cfg(windows)]
-fn prepare_windows(prepared: &Prepared, release: &Release, portable: bool) -> Result<()> {
+fn prepare_windows(
+    prepared: &Prepared,
+    release: &Release,
+    portable: bool,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    ensure!(
+        !cancel.load(Ordering::Relaxed),
+        crate::i18n::text(UPDATE_CANCELLED)
+    );
     let dir = prepared.stage.path();
     std::fs::write(dir.join("update.ps1"), include_bytes!("app_update.ps1"))?;
-    std::fs::write(
-        dir.join("plan.json"),
-        serde_json::to_vec(&serde_json::json!({
-            "version": release.version,
-            "current_version": env!("BATAT_VERSION"),
-            "exe": std::env::current_exe()?.to_str().context(crate::i18n::text("msg.4c0156c1511093f0"))?,
-            "pid": std::process::id(),
-            "portable": portable,
-            "error": crate::i18n::text(UPDATE_ERROR),
-            "rollback_error": crate::i18n::text("msg.b23998989a319a48"),
-            "title": crate::i18n::text(UPDATE_TITLE),
-        }))?,
-    )?;
+    let exe_str = std::env::current_exe()?
+        .to_str()
+        .context(crate::i18n::text("msg.4c0156c1511093f0"))?
+        .to_owned();
+    let base_plan = serde_json::json!({
+        "version": release.version,
+        "current_version": env!("BATAT_VERSION"),
+        "exe": exe_str,
+        "pid": std::process::id(),
+        "portable": portable,
+        "error": crate::i18n::text(UPDATE_ERROR),
+        "rollback_error": crate::i18n::text("msg.b23998989a319a48"),
+        "title": crate::i18n::text(UPDATE_TITLE),
+    });
+    std::fs::write(dir.join("plan.json"), serde_json::to_vec(&base_plan)?)?;
     ensure!(
         prepared.command("Prepare").status()?.success(),
         crate::i18n::text("msg.6c719bd1ea288c39")
     );
+    ensure!(
+        !cancel.load(Ordering::Relaxed),
+        crate::i18n::text(UPDATE_CANCELLED)
+    );
+    let manifest_bytes = std::fs::read(dir.join("payload").join("manifest.json"))?;
+    let manifest_sha256 = format!("{:x}", Sha256::digest(&manifest_bytes));
+    let mut final_plan = base_plan;
+    final_plan["manifest_sha256"] = serde_json::Value::String(manifest_sha256);
+    std::fs::write(dir.join("plan.json"), serde_json::to_vec(&final_plan)?)?;
     Ok(())
 }
 
@@ -584,8 +663,7 @@ fn rpm_version(mut command: Command) -> Option<String> {
     }
     let text = std::str::from_utf8(&output.stdout).ok()?.trim();
     let version = text
-        .strip_prefix("quasar-terminal 0 ")
-        .or_else(|| text.strip_prefix("codebase-terminal 0 "))?
+        .strip_prefix("quasar-terminal 0 ")?
         .strip_suffix(" x86_64")?;
     (!version.contains(char::is_whitespace)).then(|| version.to_owned())
 }
@@ -599,6 +677,12 @@ fn fedora_installed() -> Option<String> {
 
 #[cfg(target_os = "linux")]
 fn verify_rpm(path: &Path, version: &str) -> Result<()> {
+    let sig_output = Command::new("/usr/bin/rpm").arg("-K").arg(path).output()?;
+    let sig_text = String::from_utf8_lossy(&sig_output.stdout);
+    ensure!(
+        rpm_signature_ok(sig_output.status.success(), &sig_text),
+        "RPM GPG signature verification failed"
+    );
     let mut rpm = Command::new("/usr/bin/rpm");
     rpm.arg("-qp").arg(path);
     ensure!(rpm_version(rpm).as_deref() == Some(version));
@@ -606,7 +690,15 @@ fn verify_rpm(path: &Path, version: &str) -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn prepare_fedora(prepared: &Prepared, release: &Release) -> Result<()> {
+fn prepare_fedora(
+    prepared: &mut Prepared,
+    release: &Release,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    ensure!(
+        !cancel.load(Ordering::Relaxed),
+        crate::i18n::text(UPDATE_CANCELLED)
+    );
     let platform = Platform::installed().context("Fedora package changed")?;
     let installed = env!("QUASAR_RELEASE_VERSION");
     let version = platform
@@ -622,9 +714,11 @@ fn prepare_fedora(prepared: &Prepared, release: &Release) -> Result<()> {
     runtime.block_on(download(
         &recovery,
         std::fs::File::create_new(&backup)?,
+        cancel,
         |_| {},
     ))?;
     verify_rpm(&backup, installed)?;
+    prepared.recovery_sha256 = recovery.sha256;
     std::fs::copy(FEDORA_EXE, dir.join("quasar-recovery"))?;
     std::fs::write(dir.join("update.sh"), include_bytes!("app_update.sh"))?;
     Ok(())
@@ -692,6 +786,7 @@ impl InstallOnExit {
 #[derive(Default)]
 pub(crate) struct Update {
     worker: Option<Receiver<Event>>,
+    worker_cancel: Option<Arc<AtomicBool>>,
     release: Option<Release>,
     etag: Option<String>,
     consecutive_failures: u32,
@@ -774,6 +869,9 @@ impl Update {
             .preparing_generation
             .is_some_and(|approved| approved != generation)
         {
+            if let Some(cancel) = self.worker_cancel.take() {
+                cancel.store(true, Ordering::Relaxed);
+            }
             self.worker = None;
             self.preparing_generation = None;
             self.progress = None;
@@ -816,6 +914,7 @@ impl Update {
                 Ok(Event::Superseded(release)) => {
                     self.release = Some(release);
                     self.worker = None;
+                    self.worker_cancel = None;
                     self.preparing_generation = None;
                     self.progress = None;
                     self.confirm = true;
@@ -824,6 +923,7 @@ impl Update {
                 Ok(Event::Extracting) => self.extracting = true,
                 Ok(Event::Prepared(result)) => {
                     self.worker = None;
+                    self.worker_cancel = None;
                     self.preparing_generation = None;
                     self.progress = None;
                     self.extracting = false;
@@ -1134,28 +1234,40 @@ impl Update {
             if install && open && !cancel {
                 let generation = crate::ui_dialogs::application_exit_generation(ctx);
                 let (tx, rx) = mpsc::channel();
+                let cancel_flag = Arc::new(AtomicBool::new(false));
+                let worker_cancel = cancel_flag.clone();
                 let ctx = ctx.clone();
                 let release = release.clone();
                 let portable = self.portable;
                 match std::thread::Builder::new()
                     .name("batat-update-download".into())
                     .spawn(move || {
+                        if worker_cancel.load(Ordering::Relaxed) {
+                            return;
+                        }
                         let result = latest_update().and_then(|candidate| {
                             candidate.context(crate::i18n::text(UPDATE_ERROR))
                         });
+                        if worker_cancel.load(Ordering::Relaxed) {
+                            return;
+                        }
                         match result {
                             Ok(candidate) if candidate.version != release.version => {
                                 publish(&ctx, &tx, Event::Superseded(candidate));
                             }
                             Ok(candidate) => {
-                                let result = prepare(&candidate, portable, &ctx, &tx);
-                                publish(&ctx, &tx, Event::Prepared(result));
+                                let result =
+                                    prepare(&candidate, portable, &ctx, &tx, &worker_cancel);
+                                if !worker_cancel.load(Ordering::Relaxed) {
+                                    publish(&ctx, &tx, Event::Prepared(result));
+                                }
                             }
                             Err(error) => publish(&ctx, &tx, Event::Prepared(Err(error))),
                         }
                     }) {
                     Ok(_) => {
                         self.worker = Some(rx);
+                        self.worker_cancel = Some(cancel_flag);
                         self.preparing_generation = Some(generation);
                         self.progress = Some(0.0);
                     }

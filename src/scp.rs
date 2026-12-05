@@ -693,6 +693,49 @@ fn read_header(channel: &mut Channel) -> Result<Header> {
     })
 }
 
+enum SendEofStep {
+    Done,
+    WouldBlock,
+    Failed(anyhow::Error),
+}
+
+fn send_eof_without_pumping(
+    stop: &AtomicBool,
+    cancel: &AtomicBool,
+    deadline: std::time::Instant,
+    mut pump_and_check_cancel: impl FnMut() -> Result<()>,
+    mut try_send_eof: impl FnMut() -> SendEofStep,
+) -> Result<()> {
+    let mut eof_in_flight = false;
+    let mut cancel_drain_deadline: Option<std::time::Instant> = None;
+    loop {
+        if !eof_in_flight {
+            pump_and_check_cancel()?;
+        } else if stop.load(std::sync::atomic::Ordering::Relaxed)
+            || cancel.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            let drain = *cancel_drain_deadline.get_or_insert_with(|| {
+                std::time::Instant::now() + std::time::Duration::from_millis(250)
+            });
+            if std::time::Instant::now() >= drain {
+                bail!(crate::file_ops::LocalizedFileError("msg.00cbde2e74dd1cfc"));
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            bail!(crate::file_ops::LocalizedFileError("msg.2a268a4afdcb489d"));
+        }
+        match try_send_eof() {
+            SendEofStep::Done => break,
+            SendEofStep::WouldBlock => {
+                eof_in_flight = true;
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            SendEofStep::Failed(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 fn finish_channel(
     mut channel: Channel,
     session: &ssh2::Session,
@@ -709,19 +752,19 @@ fn finish_channel(
     session.set_blocking(false);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     let result = (|| -> Result<()> {
-        loop {
-            check_cancel(stop, cancel)?;
-            if std::time::Instant::now() >= deadline {
-                bail!(crate::file_ops::LocalizedFileError("msg.2a268a4afdcb489d"));
-            }
-            match channel.send_eof() {
-                Ok(()) => break,
+        send_eof_without_pumping(
+            stop,
+            cancel,
+            deadline,
+            || check_cancel(stop, cancel),
+            || match channel.send_eof() {
+                Ok(()) => SendEofStep::Done,
                 Err(error) if error.code() == ssh2::ErrorCode::Session(-37) => {
-                    std::thread::sleep(std::time::Duration::from_millis(2))
+                    SendEofStep::WouldBlock
                 }
-                Err(error) => return Err(error.into()),
-            }
-        }
+                Err(error) => SendEofStep::Failed(error.into()),
+            },
+        )?;
         let code = super::bounded_channel_status(session, &mut channel, stop, cancel)?;
         if code != 0 {
             bail!(crate::tr_format!("msg.e734d50f8f9502c2", code = code));

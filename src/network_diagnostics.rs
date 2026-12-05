@@ -661,6 +661,8 @@ pub(crate) struct Manager {
     export_requested: bool,
     export_feedback: ExportFeedback,
     export_message: ExportMessage,
+    snapshot_dirty: bool,
+    snapshot_language: Option<crate::i18n::Language>,
 }
 impl Default for Manager {
     fn default() -> Self {
@@ -711,6 +713,8 @@ impl Default for Manager {
             export_feedback: Default::default(),
             export_message: Default::default(),
             map_points: Default::default(),
+            snapshot_dirty: true,
+            snapshot_language: None,
         }
     }
 }
@@ -776,7 +780,25 @@ fn trace_route(
     Ok(())
 }
 
-fn hidden_command(program: &str) -> std::process::Command {
+#[cfg(windows)]
+pub(crate) fn windows_powershell_path() -> std::path::PathBuf {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+    let mut buffer = vec![0u16; 260];
+    let mut len = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) };
+    if len as usize >= buffer.len() {
+        buffer.resize(len as usize + 1, 0);
+        len = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) };
+    }
+    if len > 0 && (len as usize) < buffer.len() {
+        let dir = std::ffi::OsString::from_wide(&buffer[..len as usize]);
+        return std::path::PathBuf::from(dir).join("WindowsPowerShell\\v1.0\\powershell.exe");
+    }
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+    std::path::PathBuf::from(root).join("System32\\WindowsPowerShell\\v1.0\\powershell.exe")
+}
+
+fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
     let mut command = std::process::Command::new(program);
     #[cfg(windows)]
     {
@@ -788,7 +810,7 @@ fn hidden_command(program: &str) -> std::process::Command {
 #[cfg(windows)]
 fn system_json(script: &str, stop: &AtomicBool) -> Result<Vec<u8>> {
     use std::io::Read;
-    let child = hidden_command("powershell.exe")
+    let child = hidden_command(windows_powershell_path())
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -944,6 +966,7 @@ impl Manager {
         self.trace_job = None;
         self.geo = None;
         self.trace_view = Default::default();
+        self.snapshot_dirty = true;
     }
 
     pub(crate) fn trace_menu_item(&mut self, ui: &mut egui::Ui, map: bool) {
@@ -971,7 +994,10 @@ impl Manager {
             .spawn(move || {
                 let _ = send.send(Event::Subnets(discover_subnets(&stop)));
             }) {
-            Ok(_) => self.job = Some(Job { cancel, receive }),
+            Ok(_) => {
+                self.job = Some(Job { cancel, receive });
+                self.snapshot_dirty = true;
+            }
             Err(e) => self.error = e.to_string(),
         }
     }
@@ -1047,6 +1073,7 @@ impl Manager {
                 self.error.clear();
                 self.status = ScanStatus::Discovering;
                 self.job = Some(Job { cancel, receive });
+                self.snapshot_dirty = true;
             }
             Err(e) => self.error = e.to_string(),
         }
@@ -1081,6 +1108,7 @@ impl Manager {
                 self.map_points.clear();
                 self.error.clear();
                 self.error_detail = None;
+                self.snapshot_dirty = true;
                 if let Some(web) = &self.web {
                     web.set_points("");
                 }
@@ -1096,12 +1124,7 @@ impl Manager {
         } else {
             self.ping_address.trim().to_owned()
         };
-        if target.is_empty()
-            || target.len() > 253
-            || target
-                .chars()
-                .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | ':' | '@'))
-        {
+        if !valid_echo_target(&target) {
             self.set_network_error(NetworkError("msg.cff4d5d0f201a792").into());
             return;
         }
@@ -1166,6 +1189,7 @@ impl Manager {
             self.map_ready = false;
             self.trace.clear();
             self.trace_job = job;
+            self.snapshot_dirty = true;
             self.map_points.clear();
         } else {
             self.active_ping_ip = requested.clone();
@@ -1181,6 +1205,8 @@ impl Manager {
     }
     fn open_web(&mut self) {
         if self.web.is_none() {
+            self.snapshot_dirty = true;
+            self.sync_shared_snapshot();
             match crate::network_map::Server::start(self.shared.clone()) {
                 Ok(server) => self.web = Some(server),
                 Err(e) => {
@@ -1188,6 +1214,37 @@ impl Manager {
                     return;
                 }
             }
+        }
+    }
+
+    fn sync_shared_snapshot(&mut self) {
+        let current_language = crate::i18n::language();
+        if !self.snapshot_dirty && self.snapshot_language == Some(current_language) {
+            return;
+        }
+        self.export_feedback.message = self.export_message.display();
+        if let Ok(mut shared) = self.shared.lock() {
+            let mut hosts = self.hosts.clone();
+            for host in &mut hosts {
+                host.localize();
+                for port in &mut host.ports {
+                    if port.own_description {
+                        port.description = port.display_description().to_owned();
+                    }
+                }
+            }
+            *shared = Snapshot {
+                hosts,
+                subnets: self.subnets.clone(),
+                trace: self.trace.clone(),
+                status: self.status.display(),
+                scanning: self.job.is_some(),
+                tracing: self.trace_job.is_some(),
+                analyzing: self.geo.is_some(),
+                export: self.export_feedback.clone(),
+            };
+            self.snapshot_dirty = false;
+            self.snapshot_language = Some(current_language);
         }
     }
 
@@ -1211,6 +1268,7 @@ impl Manager {
                     Ok(false) => ExportMessage::Canceled,
                     Err(error) => ExportMessage::Failed(error),
                 };
+                self.snapshot_dirty = true;
             }
         }
         if let Some(web) = &mut self.web {
@@ -1229,6 +1287,7 @@ impl Manager {
                     self.trace_job = None;
                     self.geo = None;
                     self.trace_completed = false;
+                    self.snapshot_dirty = true;
                     continue;
                 }
                 if action == "export-xlsx" {
@@ -1240,6 +1299,7 @@ impl Manager {
                         self.export_feedback.busy = true;
                         self.export_message = ExportMessage::Empty;
                         self.export_requested = true;
+                        self.snapshot_dirty = true;
                     }
                     continue;
                 }
@@ -1285,6 +1345,9 @@ impl Manager {
                             break;
                         }
                     };
+                    if kind != 1 {
+                        self.snapshot_dirty = true;
+                    }
                     match event {
                         Event::Subnets(result) => {
                             finished = true;
@@ -1418,6 +1481,9 @@ impl Manager {
             }
             if finished {
                 *slot = None;
+                if kind != 1 {
+                    self.snapshot_dirty = true;
+                }
             }
         }
         if self.map_visible
@@ -1428,30 +1494,11 @@ impl Manager {
         {
             self.start_geo();
         }
-        self.export_feedback.message = self.export_message.display();
-        if let Ok(mut shared) = self.shared.lock() {
-            let mut hosts = self.hosts.clone();
-            for host in &mut hosts {
-                host.localize();
-                for port in &mut host.ports {
-                    if port.own_description {
-                        port.description = port.display_description().to_owned();
-                    }
-                }
+        if self.web.is_some() {
+            self.sync_shared_snapshot();
+            if let Some(web) = &self.web {
+                web.set_points(&self.map_points);
             }
-            *shared = Snapshot {
-                hosts,
-                subnets: self.subnets.clone(),
-                trace: self.trace.clone(),
-                status: self.status.display(),
-                scanning: self.job.is_some(),
-                tracing: self.trace_job.is_some(),
-                analyzing: self.geo.is_some(),
-                export: self.export_feedback.clone(),
-            };
-        }
-        if let Some(web) = &self.web {
-            web.set_points(&self.map_points);
         }
     }
     pub(crate) fn show_with_broker(
@@ -1467,6 +1514,7 @@ impl Manager {
                 self.export_feedback.serial = self.export_feedback.serial.wrapping_add(1);
                 self.export_feedback.error = false;
                 self.export_message = ExportMessage::Canceled;
+                self.snapshot_dirty = true;
             }
         }
         if let Some(task) = &mut self.export_task {
@@ -1480,6 +1528,7 @@ impl Manager {
                     Ok(false) => ExportMessage::Canceled,
                     Err(error) => ExportMessage::Failed(error),
                 };
+                self.snapshot_dirty = true;
             }
         }
         if !self.results_visible {
@@ -1710,6 +1759,7 @@ impl Manager {
             self.visible = open;
             if !open && !self.results_visible {
                 self.job = None;
+                self.snapshot_dirty = true;
             }
         }
         if self.results_visible {
@@ -1754,6 +1804,7 @@ impl Manager {
                                     self.export_feedback.serial.wrapping_add(1);
                                 self.export_feedback.error = true;
                                 self.export_message = ExportMessage::Failed(error);
+                                self.snapshot_dirty = true;
                             }
                         }
                     }
@@ -1775,6 +1826,7 @@ impl Manager {
                 if !self.visible {
                     self.job = None;
                 }
+                self.snapshot_dirty = true;
             }
         }
         if self.ping_visible {
@@ -1822,6 +1874,7 @@ impl Manager {
                                 self.trace_job = None;
                                 self.geo = None;
                                 self.trace_completed = false;
+                                self.snapshot_dirty = true;
                             } else {
                                 self.start_echo(true);
                             }
@@ -1986,10 +2039,30 @@ impl Manager {
                 let result = crate::network_map::locate_online(&hops, &stop);
                 let _ = send.send(Event::Geo(result));
             }) {
-            Ok(_) => self.geo = Some(Job { cancel, receive }),
+            Ok(_) => {
+                self.geo = Some(Job { cancel, receive });
+                self.snapshot_dirty = true;
+            }
             Err(e) => self.error = e.to_string(),
         }
     }
+}
+
+fn valid_echo_target(target: &str) -> bool {
+    if target.is_empty() || target.len() > 253 {
+        return false;
+    }
+    if target.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    if target.trim_matches(['[', ']']).parse::<IpAddr>().is_ok() {
+        let has_open = target.starts_with('[');
+        let has_close = target.ends_with(']');
+        return has_open == has_close;
+    }
+    !target
+        .chars()
+        .any(|c| matches!(c, '/' | '\\' | ':' | '@' | '[' | ']'))
 }
 
 

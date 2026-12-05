@@ -58,6 +58,10 @@ impl Startup {
                         .next()
                         .and_then(|link| link.into_string().ok())
                         .context(crate::i18n::text("msg.4b790df27b3516ee"))?;
+                    anyhow::ensure!(
+                        arguments.next().is_none(),
+                        crate::i18n::text("msg.77c4d926f6852364")
+                    );
                     Action::ConnectionLink(link)
                 }
                 Some("--ssh-profile") => {

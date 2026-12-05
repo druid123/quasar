@@ -152,6 +152,33 @@ fn hotkey_label(key: Option<u8>) -> String {
         .unwrap_or_else(|| crate::i18n::text("msg.ae6bef78e3c5ad94").into())
 }
 
+fn vk_label(symbol: u32) -> String {
+    match symbol {
+        0x08 => "Backspace".into(),
+        0x09 => "Tab".into(),
+        0x0d => "Enter".into(),
+        0x10 | 0xa0 | 0xa1 => "Shift".into(),
+        0x11 | 0xa2 | 0xa3 => "Ctrl".into(),
+        0x12 | 0xa4 | 0xa5 => "Alt".into(),
+        0x1b => "Esc".into(),
+        0x20 => "Space".into(),
+        0x21 => "Page Up".into(),
+        0x22 => "Page Down".into(),
+        0x23 => "End".into(),
+        0x24 => "Home".into(),
+        0x25 => "←".into(),
+        0x26 => "↑".into(),
+        0x27 => "→".into(),
+        0x28 => "↓".into(),
+        0x2d => "Insert".into(),
+        0x2e => "Delete".into(),
+        0x5b | 0x5c => "Win".into(),
+        0x30..=0x39 | 0x41..=0x5a => format!("«{}»", char::from_u32(symbol).unwrap_or('?')),
+        0x70..=0x87 => format!("F{}", symbol - 0x6f),
+        _ => format!("VK 0x{symbol:02X}"),
+    }
+}
+
 fn key_label(symbol: u32) -> String {
     match symbol {
         0xff08 => "Backspace".into(),
@@ -215,6 +242,9 @@ pub struct Startup {
     digest: [u8; 32],
 }
 
+const MAX_FLATTEN_STEPS: usize = 100_000;
+const MAX_FLATTEN_BYTES: usize = 16 * 1024 * 1024;
+
 pub struct Manager {
     pub visible: bool,
     sidebar: sidebar::State,
@@ -232,6 +262,16 @@ pub struct Manager {
     dirty: bool,
     full_backup: Option<Vec<Macro>>,
     editor: editor::State,
+}
+
+impl Drop for Manager {
+    fn drop(&mut self) {
+        if let Some(playback) = &self.playback {
+            if matches!(playback.target, Target::Desktop | Target::Window(_)) {
+                crate::input_inject::release_all();
+            }
+        }
+    }
 }
 
 impl Manager {
@@ -380,6 +420,10 @@ impl Manager {
     }
 
     fn begin_global(&mut self, name: &str, kind: Kind) {
+        if self.load_failed {
+            self.error = crate::i18n::text("msg.78896e28e4115795").into();
+            return;
+        }
         let mut item = self.fresh(name);
         item.global = true;
         self.playback = None;
@@ -400,6 +444,10 @@ impl Manager {
     }
 
     pub fn start_terminal_recording(&mut self) {
+        if self.load_failed {
+            self.error = crate::i18n::text("msg.78896e28e4115795").into();
+            return;
+        }
         if !self.available_for_startup() {
             return;
         }
@@ -412,32 +460,37 @@ impl Manager {
     }
 
     pub fn finish_recording(&mut self) {
-        if let Some((mut item, _, _)) = self.recording.take() {
+        if let Some((mut item, started, kind)) = self.recording.take() {
             if item.actions.is_empty() {
                 self.error = crate::i18n::text("msg.a422a3efe1128c19").into();
                 return;
             }
             item.id = self.next_id();
-            self.selected = Some(item.id);
-            self.library.push(item.clone());
-            if let Some(backup) = &self.full_backup {
-                let mut saved = backup.clone();
-                saved.push(item);
-                match self.save_library(&saved) {
-                    Ok(()) => {
-                        self.full_backup = Some(saved);
-                        self.error.clear();
+            let mut updated = self
+                .full_backup
+                .clone()
+                .unwrap_or_else(|| self.library.clone());
+            updated.push(item.clone());
+            match self.save_library(&updated) {
+                Ok(()) => {
+                    let id = item.id;
+                    if self.full_backup.is_some() {
+                        self.full_backup = Some(updated);
+                        self.library.push(item);
+                    } else {
+                        self.library = updated;
                     }
-                    Err(error) => {
-                        self.dirty = true;
-                        self.sidebar.record_error(
-                            &mut self.error,
-                            anyhow::Error::new(MacroSaveError(error)),
-                        );
-                    }
+                    self.selected = Some(id);
+                    self.dirty = false;
+                    self.error.clear();
                 }
-            } else {
-                self.persist();
+                Err(error) => {
+                    self.pending_recording = Some((item, started, kind));
+                    self.sidebar.record_error(
+                        &mut self.error,
+                        anyhow::Error::new(MacroSaveError(error)),
+                    );
+                }
             }
         }
     }
@@ -500,7 +553,8 @@ impl Manager {
         remote: Option<Target>,
     ) {
         use crate::ui_widgets::{icon_button, Icon};
-        let idle = self.available_for_startup() && self.pending_recording.is_none();
+        let idle =
+            !self.load_failed && self.available_for_startup() && self.pending_recording.is_none();
         let response = icon_button(
             ui,
             Icon::Record,
@@ -520,7 +574,7 @@ impl Manager {
             Icon::Tabs,
             crate::i18n::text("msg.1d5d95067775ca80"),
             false,
-            idle,
+            idle && crate::input_record::SUPPORTED,
         )
         .clicked()
         {
@@ -531,7 +585,7 @@ impl Manager {
             Icon::Connections,
             crate::i18n::text("msg.f183ba0bd9708f35"),
             false,
-            idle,
+            idle && crate::input_record::SUPPORTED,
         )
         .clicked()
         {
@@ -615,13 +669,30 @@ impl Manager {
         }
     }
 
+    fn flatten_macro(&self, id: u64, target: Option<Target>) -> Result<VecDeque<Action>> {
+        let mut actions = VecDeque::new();
+        self.flatten(
+            id,
+            &mut Vec::new(),
+            &mut actions,
+            &mut MAX_FLATTEN_STEPS.clone(),
+            &mut MAX_FLATTEN_BYTES.clone(),
+            target,
+            None,
+        )?;
+        Ok(actions)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn flatten(
         &self,
         id: u64,
         stack: &mut Vec<u64>,
         result: &mut VecDeque<Action>,
         budget: &mut usize,
+        byte_budget: &mut usize,
         target: Option<Target>,
+        expected_global: Option<bool>,
     ) -> Result<()> {
         if stack.len() >= 32 || stack.contains(&id) {
             bail!(MacroPhrase("msg.9c9326371d41bd1d"));
@@ -631,11 +702,17 @@ impl Manager {
             .iter()
             .find(|m| m.id == id)
             .context(MacroPhrase("msg.65be1155caecc3aa"))?;
+        if let Some(root_global) = expected_global {
+            if item.global != root_global {
+                bail!(MacroPhrase("msg.658e28996f8612fc"));
+            }
+        }
         if let (Some(target), Some(protocol)) = (target, item.remote_protocol) {
             if RemoteProtocol::from_target(target) != Some(protocol) {
                 bail!(MacroPhrase("msg.658e28996f8612fc"));
             }
         }
+        let next_expected_global = expected_global.unwrap_or(item.global);
         stack.push(id);
         for action in &item.actions {
             if *budget == 0 {
@@ -643,8 +720,26 @@ impl Manager {
             }
             *budget -= 1;
             match action {
-                Action::Call(nested) => self.flatten(*nested, stack, result, budget, target)?,
-                _ => result.push_back(action.clone()),
+                Action::Call(nested) => self.flatten(
+                    *nested,
+                    stack,
+                    result,
+                    budget,
+                    byte_budget,
+                    target,
+                    Some(next_expected_global),
+                )?,
+                _ => {
+                    let cost = match action {
+                        Action::Input(text) | Action::Text(text) => text.len().max(1),
+                        _ => 16,
+                    };
+                    if *byte_budget < cost {
+                        bail!(MacroPhrase("msg.7d9bc7a710b9ab98"));
+                    }
+                    *byte_budget -= cost;
+                    result.push_back(action.clone());
+                }
             }
         }
         stack.pop();
@@ -652,9 +747,11 @@ impl Manager {
     }
 
     fn start(&mut self, id: u64, target: Option<Target>) -> Result<()> {
+        if !self.available_for_startup() {
+            bail!(MacroPhrase("msg.7251e8f13b24452e"));
+        }
         let target = target.context(MacroPhrase("msg.6d6d0e4f56d591eb"))?;
-        let mut actions = VecDeque::new();
-        self.flatten(id, &mut Vec::new(), &mut actions, &mut 100_000, Some(target))?;
+        let actions = self.flatten_macro(id, Some(target))?;
         check_target(target, &actions)?;
         self.playback = Some(Playback {
             target,
@@ -665,8 +762,7 @@ impl Manager {
     }
 
     fn startup_actions(&self, id: u64) -> Result<(Startup, VecDeque<Action>)> {
-        let mut actions = VecDeque::new();
-        self.flatten(id, &mut Vec::new(), &mut actions, &mut 100_000, None)?;
+        let actions = self.flatten_macro(id, None)?;
         let digest = Sha256::digest(serde_json::to_vec(&actions)?).into();
         Ok((Startup { id, digest }, actions))
     }
@@ -704,6 +800,9 @@ impl Manager {
         terminal: Option<u64>,
         remote: Option<Target>,
     ) -> Result<()> {
+        if crate::ui_dialogs::modal_is_open(ctx) {
+            return Ok(());
+        }
         let mut chosen = None;
         ctx.input_mut(|input| {
             input.events.retain(|event| {
@@ -751,6 +850,9 @@ impl Manager {
             if matches.next().is_some() {
                 bail!(crate::tr_format!("msg.2b54ed58851b0ee0", number = number));
             }
+            if self.has_modified_draft(id) {
+                bail!(MacroPhrase("msg.f7cbe57ee5f53518"));
+            }
             let target = self
                 .target_for(id, terminal, remote)
                 .context(MacroPhrase("msg.a090424072b7bae5"))?;
@@ -764,18 +866,24 @@ impl Manager {
         if item.global {
             return Some(Target::Desktop);
         }
-        let mut actions = VecDeque::new();
-        self.flatten(id, &mut Vec::new(), &mut actions, &mut 100_000, None)
-            .ok()?;
+        let actions = self.flatten_macro(id, None).ok()?;
         if actions.iter().any(remote_action) {
             remote.filter(|&target| {
-                target.is_remote() && self.flatten(
-                    id, &mut Vec::new(), &mut VecDeque::new(), &mut 100_000, Some(target),
-                ).is_ok()
+                target.is_remote() && self.flatten_macro(id, Some(target)).is_ok()
             })
         } else {
             terminal.map(Target::Terminal)
         }
+    }
+
+    fn is_terminal_startup_eligible(&self, item: &Macro) -> bool {
+        if item.global || item.remote_protocol.is_some() {
+            return false;
+        }
+        let Ok(actions) = self.flatten_macro(item.id, None) else {
+            return false;
+        };
+        check_target(Target::Terminal(0), &actions).is_ok()
     }
 
     pub fn startup_picker(&self, ui: &mut egui::Ui, binding: &mut Option<Startup>) -> Result<()> {
@@ -804,6 +912,9 @@ impl Manager {
                     chosen = Some(None);
                 }
                 for item in &self.library {
+                    if !self.is_terminal_startup_eligible(item) {
+                        continue;
+                    }
                     let label = if item.folder.is_empty() {
                         item.name.clone()
                     } else {
@@ -818,7 +929,16 @@ impl Manager {
                 }
             });
         match chosen {
-            Some(Some(id)) => *binding = Some(self.startup_actions(id)?.0),
+            Some(Some(id)) => {
+                if self
+                    .library
+                    .iter()
+                    .find(|item| item.id == id)
+                    .is_some_and(|item| self.is_terminal_startup_eligible(item))
+                {
+                    *binding = Some(self.startup_actions(id)?.0);
+                }
+            }
             Some(None) => *binding = None,
             None => {}
         }
@@ -921,11 +1041,7 @@ impl Manager {
     }
 
     pub(crate) fn reload_external(&mut self) {
-        if self.dirty
-            || self.recording.is_some()
-            || self.pending_recording.is_some()
-            || self.playback.is_some()
-        {
+        if self.dirty || self.recording.is_some() || self.playback.is_some() {
             return;
         }
         let Ok(file) = storage::path("macros.json") else {
@@ -1026,8 +1142,7 @@ impl Manager {
             .find(|m| m.id == id)
             .context(MacroPhrase("msg.bf7be327600ac67c"))?
             .clone();
-        let mut actions = VecDeque::new();
-        self.flatten(id, &mut Vec::new(), &mut actions, &mut 100_000, None)?;
+        let actions = self.flatten_macro(id, None)?;
         item.actions = actions.into();
         item.hotkey = None;
         let mut export = std::path::PathBuf::from(self.file.trim());
@@ -1057,8 +1172,7 @@ impl Manager {
             .find(|m| m.id == id)
             .context(MacroPhrase("msg.bf7be327600ac67c"))?
             .clone();
-        let mut actions = VecDeque::new();
-        self.flatten(id, &mut Vec::new(), &mut actions, &mut 100_000, None)?;
+        let actions = self.flatten_macro(id, None)?;
         item.actions = actions.into();
         item.hotkey = None;
         Ok(serde_json::to_string_pretty(&item)?)
@@ -1165,6 +1279,63 @@ fn read_clipboard_text() -> Option<String> {
 
 #[cfg(not(windows))]
 fn read_clipboard_text() -> Option<String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+
+    fn run_read(program: &str, args: &[&str]) -> Option<String> {
+        let mut child = Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let stdout = child.stdout.take()?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buffer = Vec::new();
+            let result = stdout
+                .take((4 * 1024 * 1024 + 1) as u64)
+                .read_to_end(&mut buffer)
+                .map(|_| buffer);
+            let _ = tx.send(result);
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+            }
+        };
+        if !status.success() {
+            return None;
+        }
+        let bytes = rx.recv_timeout(Duration::from_millis(500)).ok()?.ok()?;
+        String::from_utf8(bytes).ok()
+    }
+
+    let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+    let has_x11 = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+    if has_wayland {
+        if let Some(text) = run_read("wl-paste", &["--no-newline"]) {
+            return Some(text);
+        }
+    }
+    if has_x11 {
+        if let Some(text) = run_read("xclip", &["-selection", "clipboard", "-out"]) {
+            return Some(text);
+        }
+        if let Some(text) = run_read("xsel", &["--clipboard", "--output"]) {
+            return Some(text);
+        }
+    }
     None
 }
 

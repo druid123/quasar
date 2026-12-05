@@ -462,32 +462,86 @@ impl HostKey {
 pub(crate) fn openssh_host_record(profile: &Session) -> Result<Option<String>> {
     let hosts: Vec<HostKey> = storage::load("sftp-hostkeys.json")?;
     let normalized = normalize_host(&profile.host);
-    let Some(record) = hosts
+    let matching: Vec<&HostKey> = hosts
         .iter()
-        .find(|host| normalize_host(&host.host) == normalized && host.port == profile.port)
-    else {
+        .filter(|host| normalize_host(&host.host) == normalized && host.port == profile.port)
+        .collect();
+    if matching.is_empty() {
         return Ok(None);
-    };
-    let Some(kind) = host_key_type(&record.key) else {
-        return Ok(None);
-    };
+    }
     profile.validate_endpoint()?;
-    if profile.host.bytes().any(|byte| b",!?*\\@".contains(&byte)) {
+    if normalized.bytes().any(|byte| b",!?*\\@".contains(&byte)) {
         return Ok(None);
     }
     let host = if profile.port == 22 {
-        profile.host.clone()
+        normalized
     } else {
-        format!(
-            "[{}]:{}",
-            profile.host.trim_matches(['[', ']']),
-            profile.port
-        )
+        format!("[{normalized}]:{}", profile.port)
     };
-    Ok(Some(format!(
-        "{host} {kind} {}\n",
-        base64::engine::general_purpose::STANDARD.encode(&record.key)
-    )))
+    let mut out = String::new();
+    for record in matching {
+        let Some(kind) = host_key_type(&record.key) else {
+            continue;
+        };
+        out.push_str(&format!(
+            "{host} {kind} {}\n",
+            base64::engine::general_purpose::STANDARD.encode(&record.key)
+        ));
+    }
+    if out.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(out))
+    }
+}
+
+fn host_key_preference_list(saved_types: &[String], supported: &[&str]) -> Option<String> {
+    let mut ordered: Vec<&str> = Vec::new();
+    let mut push_if_supported = |alg: &str| {
+        if let Some(&matched) = supported.iter().find(|&&item| item == alg) {
+            if !ordered.contains(&matched) {
+                ordered.push(matched);
+            }
+        }
+    };
+    for kind in saved_types {
+        if kind == "ssh-rsa" {
+            for rsa_alg in ["rsa-sha2-512", "rsa-sha2-256", "ssh-rsa"] {
+                push_if_supported(rsa_alg);
+            }
+        } else {
+            push_if_supported(kind);
+        }
+    }
+    if ordered.is_empty() {
+        return None;
+    }
+    for &alg in supported {
+        if !ordered.contains(&alg) {
+            ordered.push(alg);
+        }
+    }
+    Some(ordered.join(","))
+}
+
+fn prioritize_saved_host_keys(profile: &Session, session: &ssh2::Session) {
+    let Ok(hosts) = storage::load::<Vec<HostKey>>("sftp-hostkeys.json") else {
+        return;
+    };
+    let normalized = normalize_host(&profile.host);
+    let saved_types: Vec<String> = hosts
+        .iter()
+        .filter(|host| normalize_host(&host.host) == normalized && host.port == profile.port)
+        .filter_map(HostKey::effective_key_type)
+        .collect();
+    if saved_types.is_empty() {
+        return;
+    }
+    if let Ok(supported) = session.supported_algs(ssh2::MethodType::HostKey) {
+        if let Some(prefs) = host_key_preference_list(&saved_types, &supported) {
+            let _ = session.method_pref(ssh2::MethodType::HostKey, &prefs);
+        }
+    }
 }
 
 pub struct Connection {
@@ -628,13 +682,18 @@ impl Drop for Connection {
 }
 
 fn check_cancel(stop: &AtomicBool, cancel: &AtomicBool) -> Result<()> {
+    let mut cancel_drain_deadline: Option<Instant> = None;
     loop {
         match workspace::pump_active()? {
             workspace::ShellPump::Idle | workspace::ShellPump::MoreData => break,
             workspace::ShellPump::Ended => bail!(crate::i18n::text("msg.a58a5ff0df96eb7f")),
             workspace::ShellPump::Busy => {
                 if stop.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
-                    bail!(crate::file_ops::LocalizedFileError("msg.00cbde2e74dd1cfc"));
+                    let deadline = *cancel_drain_deadline
+                        .get_or_insert_with(|| Instant::now() + Duration::from_millis(250));
+                    if Instant::now() >= deadline {
+                        bail!(crate::file_ops::LocalizedFileError("msg.00cbde2e74dd1cfc"));
+                    }
                 }
                 thread::sleep(Duration::from_millis(2));
             }
@@ -655,30 +714,57 @@ fn verify_host(
     let (key, _) = session
         .host_key()
         .context(crate::file_ops::LocalizedFileError("msg.c1683af24f14c2d0"))?;
+    let known_hosts_file = directories::BaseDirs::new()
+        .map(|base| base.home_dir().join(".ssh").join("known_hosts"));
+    verify_host_key(
+        profile,
+        key,
+        known_hosts_file.as_deref(),
+        session,
+        send,
+        stop,
+    )
+}
+
+fn verify_host_key(
+    profile: &Session,
+    key: &[u8],
+    known_hosts_file: Option<&Path>,
+    session: &ssh2::Session,
+    send: &EventSender,
+    stop: &AtomicBool,
+) -> Result<()> {
     let fingerprint = key_fingerprint(key);
     let key_type = host_key_type(key);
+    let normalized_host = normalize_host(&profile.host);
     let hosts: Vec<HostKey> = storage::load("sftp-hostkeys.json")?;
-    let previous = hosts
+    let exact = hosts
         .iter()
-        .find(|host| host.matches_endpoint(&profile.host, profile.port, key_type.as_deref()));
-    if previous.is_some_and(|known| known.key.as_slice() == key) {
+        .find(|host| host.matches_endpoint(&normalized_host, profile.port, key_type.as_deref()));
+    if exact.is_some_and(|known| known.key.as_slice() == key) {
         return Ok(());
     }
-    if let Some(base) = directories::BaseDirs::new().filter(|_| previous.is_none()) {
-        let file = base.home_dir().join(".ssh").join("known_hosts");
-        if file.try_exists()? {
-            let mut known = session.known_hosts()?;
-            known.read_file(&file, ssh2::KnownHostFileKind::OpenSSH)?;
-            match known.check_port(&profile.host, profile.port, key) {
-                ssh2::CheckResult::Match => return Ok(()),
-                ssh2::CheckResult::Mismatch => bail!(crate::tr_format!(
-                    "msg.55c25b489e9187ba",
-                    fingerprint = fingerprint
-                )),
-                ssh2::CheckResult::Failure => {
-                    bail!(crate::file_ops::LocalizedFileError("msg.f98b4cd65fd29548"))
+    let previous = exact.or_else(|| {
+        hosts
+            .iter()
+            .find(|host| host.matches_endpoint(&normalized_host, profile.port, None))
+    });
+    if previous.is_none() {
+        if let Some(file) = known_hosts_file {
+            if file.try_exists()? {
+                let mut known = session.known_hosts()?;
+                known.read_file(file, ssh2::KnownHostFileKind::OpenSSH)?;
+                match known.check_port(&normalized_host, profile.port, key) {
+                    ssh2::CheckResult::Match => return Ok(()),
+                    ssh2::CheckResult::Mismatch => bail!(crate::tr_format!(
+                        "msg.55c25b489e9187ba",
+                        fingerprint = fingerprint
+                    )),
+                    ssh2::CheckResult::Failure => {
+                        bail!(crate::file_ops::LocalizedFileError("msg.f98b4cd65fd29548"))
+                    }
+                    ssh2::CheckResult::NotFound => {}
                 }
-                ssh2::CheckResult::NotFound => {}
             }
         }
     }
@@ -742,9 +828,18 @@ fn save_host_key(profile: &Session, previous: Option<&[u8]>, key: &[u8]) -> Resu
     let mut hosts: Vec<HostKey> = storage::load("sftp-hostkeys.json")?;
     let normalized_host = normalize_host(&profile.host);
     let key_type = host_key_type(key);
-    let current = hosts
-        .iter_mut()
-        .find(|host| host.matches_endpoint(&normalized_host, profile.port, key_type.as_deref()));
+    let current_index = hosts
+        .iter()
+        .position(|host| host.matches_endpoint(&normalized_host, profile.port, key_type.as_deref()))
+        .or_else(|| {
+            previous.and_then(|expected| {
+                hosts.iter().position(|host| {
+                    host.matches_endpoint(&normalized_host, profile.port, None)
+                        && host.key.as_slice() == expected
+                })
+            })
+        });
+    let current = current_index.map(|idx| &mut hosts[idx]);
     match (current, previous) {
         (Some(host), _) if host.key.as_slice() == key => {
             if host.host != normalized_host || host.key_type != key_type {
@@ -1199,6 +1294,7 @@ fn handshake_stream(
     };
     session.set_timeout(DEFAULT_SESSION_TIMEOUT_MS);
     session.set_compress(profile.compression);
+    prioritize_saved_host_keys(profile, &session);
     session.set_tcp_stream(stream);
     log_connect(log, "Exchanging SSH banner and keys...");
     if let Err(error) = session.handshake() {
@@ -1877,17 +1973,30 @@ fn root_backup_path(temporary: &str, path: &str) -> String {
 const ROOT_READY_MARKER: &[u8] = b"__QZ_ROOT_READY__";
 
 fn root_prompt_ready(banner: &[u8]) -> bool {
-    if let Some(pos) = banner
+    let Some(pos) = banner
         .windows(ROOT_READY_MARKER.len())
         .rposition(|window| window == ROOT_READY_MARKER)
-    {
-        let after = &banner[pos + ROOT_READY_MARKER.len()..];
-        let trimmed = after.trim_ascii_end();
-        if trimmed.ends_with(b":") {
-            return true;
-        }
+    else {
+        return false;
+    };
+    let after = &banner[pos + ROOT_READY_MARKER.len()..];
+    let Some(last_line) = after
+        .split(|&byte| byte == b'\n' || byte == b'\r')
+        .rev()
+        .map(|line| line.trim_ascii())
+        .find(|line| !line.is_empty())
+    else {
+        return false;
+    };
+    let Some(stem) = last_line.strip_suffix(b":") else {
+        return false;
+    };
+    let stem = stem.trim_ascii();
+    if stem.is_empty() || stem.contains(&b':') {
+        return false;
     }
-    false
+    let lowered: Vec<u8> = stem.iter().map(u8::to_ascii_lowercase).collect();
+    lowered == b"password" || lowered.ends_with(b" password")
 }
 
 fn validate_zip_entries(listing: &[u8]) -> Result<()> {
@@ -1970,10 +2079,98 @@ fn root_write_command(temporary: &str, path: &str, account: Option<&str>) -> Str
     let quoted_inner = shell_quote(&root_write_inner(temporary, path, alternate));
     if let Some(account) = account {
         let account = if account == "root" { "root".into() } else { shell_quote(account) };
-        format!("stty -echo || exit 1; printf '__QZ_ROOT_READY__'; exec su {account} -c {quoted_inner}")
+        format!("stty -echo || exit 1; printf '__QZ_ROOT_READY__'; LC_ALL=C exec su {account} -c {quoted_inner}")
     } else {
         format!("exec sudo -n sh -c {quoted_inner}")
     }
+}
+
+const ALTERNATE_RAW_CHUNK_BYTES: usize = 180;
+
+fn write_alternate_payload(
+    values: [&str; 2],
+    stop: &AtomicBool,
+    cancel: &AtomicBool,
+    mut write_line: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    for value in values {
+        for chunk in value.as_bytes().chunks(ALTERNATE_RAW_CHUNK_BYTES) {
+            check_cancel(stop, cancel)?;
+            let mut encoded = Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(chunk));
+            encoded.push('\n');
+            write_line(encoded.as_bytes())?;
+        }
+        check_cancel(stop, cancel)?;
+        write_line(b".\n")?;
+    }
+    Ok(())
+}
+
+fn ensure_regular_file_before_write(
+    is_regular_file: bool,
+    open_write: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    if !is_regular_file {
+        bail!(crate::file_ops::LocalizedFileError("msg.582f2f916f8ef4f9"));
+    }
+    open_write()
+}
+
+fn is_zip_archive_path(path: &str) -> bool {
+    path.to_ascii_lowercase().ends_with(".zip")
+}
+
+fn archive_compress_command(parent: &str, path: &str, name: &str) -> String {
+    let archive = format!("{path}.tar.gz");
+    format!(
+        "cd {} && test ! -e {} && test ! -L {} && tar -czf {} -- {}",
+        shell_quote(parent),
+        shell_quote(&archive),
+        shell_quote(&archive),
+        shell_quote(&archive),
+        shell_quote(name)
+    )
+}
+
+fn copy_remote_command(source: &str, destination: &str, overwrite: bool) -> String {
+    let src = shell_quote(source);
+    let dst = shell_quote(destination);
+    if overwrite {
+        format!(
+            "if [ ! -L {src} ] && [ -d {src} ]; then [ ! -L {dst} ] && mkdir -p -- {dst} && cp -PRp -- {src}/. {dst}/; else [ ! -L {dst} ] && [ ! -d {dst} ] && cp -Pp -- {src} {dst}; fi"
+        )
+    } else {
+        format!("test ! -e {dst} && test ! -L {dst} && cp -PRp -- {src} {dst}")
+    }
+}
+
+fn next_copy_remote_destination(
+    directory: &str,
+    name: &str,
+    source_is_dir: bool,
+    mut exists: impl FnMut(&str) -> Result<bool>,
+) -> Result<String> {
+    let (stem, ext) = if !source_is_dir {
+        match name.rsplit_once('.') {
+            Some((s, e)) if !s.is_empty() => (s, Some(e)),
+            _ => (name, None),
+        }
+    } else {
+        (name, None)
+    };
+    for index in 1..=999usize {
+        let candidate_name = match (index, ext) {
+            (1, Some(e)) => format!("{stem} - Copy.{e}"),
+            (1, None) => format!("{stem} - Copy"),
+            (n, Some(e)) => format!("{stem} - Copy ({n}).{e}"),
+            (n, None) => format!("{stem} - Copy ({n})"),
+        };
+        let candidate = crate::files::remote_child(directory, &candidate_name)?;
+        if !exists(&candidate)? {
+            return Ok(candidate);
+        }
+    }
+    bail!(crate::file_ops::LocalizedFileError("msg.620376e7712d5a88"))
 }
 
 fn root_write_sudo_su_command(temporary: &str, path: &str) -> String {
@@ -2117,6 +2314,14 @@ fn search_remote_fast(
     if channel.exec(&command).is_err() {
         return Ok(None);
     }
+    struct BlockingGuard(ssh2::Session, bool);
+    impl Drop for BlockingGuard {
+        fn drop(&mut self) {
+            self.0.set_blocking(self.1);
+        }
+    }
+    let _blocking = BlockingGuard(session.clone(), session.is_blocking());
+    session.set_blocking(false);
     let mut entries = Vec::new();
     let mut warnings = Vec::new();
     let mut pending = Vec::new();
@@ -2127,10 +2332,25 @@ fn search_remote_fast(
             let _ = channel.close();
             bail!(crate::file_ops::LocalizedFileError("msg.c1a883622f70b797"));
         }
-        let count = channel.read(&mut buffer)?;
-        if count == 0 {
-            break;
+        if let Err(error) = check_cancel(stop, cancel) {
+            let _ = channel.close();
+            return Err(error);
         }
+        let count = match channel.read(&mut buffer) {
+            Ok(0) => {
+                if channel.eof() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(2));
+                continue;
+            }
+            Ok(count) => count,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(2));
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
         for &byte in &buffer[..count] {
             if byte == 0 {
                 scanned += 1;
@@ -2153,7 +2373,24 @@ fn search_remote_fast(
             }
         }
     }
-    channel.wait_close()?;
+    let close_deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Err(error) = check_cancel(stop, cancel) {
+            let _ = channel.close();
+            return Err(error);
+        }
+        if Instant::now() >= close_deadline {
+            let _ = channel.close();
+            bail!(crate::file_ops::LocalizedFileError("msg.3d1879a263cede47"));
+        }
+        match channel.wait_close() {
+            Ok(()) => break,
+            Err(error) if error.code() == ssh2::ErrorCode::Session(-37) => {
+                thread::sleep(Duration::from_millis(2));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
     let status = channel.exit_status()?;
     if scanned == 0 && status != 0 {
         return Ok(None);
@@ -2543,7 +2780,12 @@ fn execute(
             }
             let saved_backup;
             let ordinary = (|| -> Result<String> {
-                sftp.open_mode(Path::new(path), OpenFlags::WRITE, 0o644, OpenType::File)?.close()?;
+                let is_regular = sftp.lstat(Path::new(path))?.is_file();
+                ensure_regular_file_before_write(is_regular, || {
+                    sftp.open_mode(Path::new(path), OpenFlags::WRITE, 0o644, OpenType::File)?
+                        .close()?;
+                    Ok(())
+                })?;
                 atomic_write_text(sftp, path, text, original, stop, &request.cancel)
             })();
             match ordinary {
@@ -2614,14 +2856,53 @@ fn execute(
                                         }
                                         received.push(byte[0]);
                                     }
-                                    for value in [text, original] {
-                                        for chunk in value.as_bytes().chunks(384) {
-                                            let encoded = Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(chunk));
-                                            channel.write_all(encoded.as_bytes())?;
-                                            channel.write_all(b"\n")?;
+                                    struct BlockingGuard(ssh2::Session, bool);
+                                    impl Drop for BlockingGuard {
+                                        fn drop(&mut self) {
+                                            self.0.set_blocking(self.1);
                                         }
-                                        channel.write_all(b".\n")?;
                                     }
+                                    let _blocking = BlockingGuard(
+                                        transport.session.clone(),
+                                        transport.session.is_blocking(),
+                                    );
+                                    transport.session.set_blocking(false);
+                                    let mut drain_buf = [0u8; 4096];
+                                    let mut drained = 0usize;
+                                    write_alternate_payload(
+                                        [text.as_str(), original.as_str()],
+                                        stop,
+                                        &request.cancel,
+                                        |line| {
+                                            let mut offset = 0usize;
+                                            while offset < line.len() {
+                                                check_cancel(stop, &request.cancel)?;
+                                                loop {
+                                                    match channel.read(&mut drain_buf) {
+                                                        Ok(0) => break,
+                                                        Ok(n) => {
+                                                            drained += n;
+                                                            if drained > 1024 * 1024 {
+                                                                let _ = channel.close();
+                                                                bail!(crate::file_ops::LocalizedFileError("msg.9c542509774e0786"));
+                                                            }
+                                                        }
+                                                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                                                        Err(error) => return Err(error.into()),
+                                                    }
+                                                }
+                                                match channel.write(&line[offset..]) {
+                                                    Ok(0) => thread::sleep(Duration::from_millis(2)),
+                                                    Ok(written) => offset += written,
+                                                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                                                        thread::sleep(Duration::from_millis(2));
+                                                    }
+                                                    Err(error) => return Err(error.into()),
+                                                }
+                                            }
+                                            Ok(())
+                                        },
+                                    )?;
                                 }
                             }
                             let mut discarded = [0u8; 4096];
@@ -2708,7 +2989,7 @@ fn execute(
                 .join(" ");
             let parent = crate::files::remote_parent(destination);
             let command = format!(
-                "temporary=$(mktemp {}) || exit; trap 'rm -f -- \"$temporary\"' EXIT HUP INT TERM; tar -C {} -czf \"$temporary\" -- {} && [ ! -e {dest} ] && ln -- \"$temporary\" {dest}",
+                "temporary=$(mktemp {}) || exit; trap 'rm -f -- \"$temporary\"' EXIT HUP INT TERM; tar -C {} -czf \"$temporary\" -- {} && [ ! -e {dest} ] && [ ! -L {dest} ] && ln -- \"$temporary\" {dest}",
                 shell_quote(&format!("{parent}/.codebase-archive.XXXXXX")),
                 shell_quote(&base),
                 names,
@@ -2727,41 +3008,32 @@ fn execute(
                     .rsplit('/')
                     .next()
                     .context(crate::file_ops::LocalizedFileError("msg.5eb552d8ab94b7ee"))?;
+                let source_stat = remote_metadata(sftp, &source)?
+                    .context(crate::file_ops::LocalizedFileError("msg.912196c89e3279d2"))?;
+                let source_is_dir = source_stat.is_dir();
+                let canonical_source = if source_is_dir {
+                    Some(remote_string(sftp.realpath(Path::new(&source))?)?)
+                } else {
+                    None
+                };
                 let mut destination = crate::files::remote_child(&directory, name)?;
-                if destination == source {
-                    let (stem, ext) = match name.rsplit_once('.') {
-                        Some((s, e)) if !s.is_empty() => (s, Some(e)),
-                        _ => (name, None),
-                    };
-                    let mut picked = None;
-                    for index in 1..=999usize {
-                        let candidate_name = match (index, ext) {
-                            (1, Some(e)) => format!("{stem} - Copy.{e}"),
-                            (1, None) => format!("{stem} - Copy"),
-                            (n, Some(e)) => format!("{stem} - Copy ({n}).{e}"),
-                            (n, None) => format!("{stem} - Copy ({n})"),
-                        };
-                        let candidate = crate::files::remote_child(&directory, &candidate_name)?;
-                        if sftp.lstat(Path::new(&candidate)).is_err() {
-                            picked = Some(candidate);
-                            break;
-                        }
-                    }
-                    destination = picked.context(crate::file_ops::LocalizedFileError(
-                        "msg.620376e7712d5a88",
-                    ))?;
-                } else if crate::files::within_directory(&source, &destination) {
+                let same_target = destination == source
+                    || canonical_source.as_deref() == Some(destination.as_str());
+                if same_target {
+                    destination = next_copy_remote_destination(
+                        &directory,
+                        name,
+                        source_is_dir,
+                        |candidate| Ok(remote_metadata(sftp, candidate)?.is_some()),
+                    )?;
+                } else if crate::files::within_directory(&source, &destination)
+                    || canonical_source
+                        .as_deref()
+                        .is_some_and(|canon| crate::files::within_directory(canon, &destination))
+                {
                     bail!(crate::file_ops::LocalizedFileError("msg.620376e7712d5a88"));
                 }
-                let src = shell_quote(&source);
-                let dst = shell_quote(&destination);
-                let copy_cmd = if *overwrite {
-                    format!(
-                        "if [ -d {src} ]; then mkdir -p -- {dst} && cp -PRp -- {src}/. {dst}/; else [ ! -d {dst} ] && cp -Pp -- {src} {dst}; fi"
-                    )
-                } else {
-                    format!("test ! -e {dst} && cp -PRp -- {src} {dst}")
-                };
+                let copy_cmd = copy_remote_command(&source, &destination, *overwrite);
                 run_file_command(&transport.session, &copy_cmd, stop, &request.cancel)?;
             }
             Ok(())
@@ -2778,7 +3050,7 @@ fn execute(
                 .context(crate::file_ops::LocalizedFileError("msg.5eb552d8ab94b7ee"))?;
             let command = if *extract {
                 let destination = format!("{path}.extracted");
-                let unpack = if path.ends_with(".zip") {
+                let unpack = if is_zip_archive_path(path) {
                     let listing = read_file_command(
                         &transport.session,
                         &format!("unzip -Z1 -- {}", shell_quote(path)),
@@ -2787,16 +3059,15 @@ fn execute(
                         8 * 1024 * 1024,
                     )?;
                     validate_zip_entries(&listing)?;
-                    if let Ok(modes) = read_file_command(
+                    let modes = read_file_command(
                         &transport.session,
                         &format!("unzip -Z -- {}", shell_quote(path)),
                         stop,
                         &request.cancel,
                         8 * 1024 * 1024,
-                    ) {
-                        validate_zip_modes(&modes)?;
-                    }
-                    format!("unzip -n {}", shell_quote(path))
+                    )?;
+                    validate_zip_modes(&modes)?;
+                    format!("unzip -n -- {}", shell_quote(path))
                 } else {
                     format!(
                         "tar -xkf {} --no-same-owner --no-same-permissions",
@@ -2809,13 +3080,7 @@ fn execute(
                     shell_quote(&destination)
                 )
             } else {
-                format!(
-                    "cd {} && test ! -e {} && tar -czf {} -- {}",
-                    shell_quote(parent),
-                    shell_quote(&format!("{path}.tar.gz")),
-                    shell_quote(&format!("{path}.tar.gz")),
-                    shell_quote(name)
-                )
+                archive_compress_command(parent, path, name)
             };
             run_file_command(&transport.session, &command, stop, &request.cancel)?;
             Ok(())

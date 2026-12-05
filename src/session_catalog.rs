@@ -424,16 +424,117 @@ pub(crate) fn read_catalog(path: &Path) -> Result<Vec<Session>> {
     Ok(profiles)
 }
 
-fn validate(profile: &mut Session) -> Result<()> {
-    if profile
-        .file_proxy
-        .as_ref()
-        .is_some_and(|p| p.kind == crate::ssh_proxy::Kind::LocalCommand)
+pub(crate) fn sanitize_profile(profile: &mut Session) {
+    profile.key.clear();
+    profile.certificate.clear();
+    profile.vault_certificate = None;
+    profile.shortcut_id = None;
+    profile.startup_macro = None;
+    profile.remote_command.clear();
+    profile.remote_command_pty = false;
+    profile.keep_remote_shell = false;
+    profile.options.log_path.clear();
+    if let Some(proxy) = &mut profile.file_proxy {
+        proxy.ssh_key.clear();
+        proxy.program.clear();
+        proxy.arguments.clear();
+        proxy.ssh_command.clear();
+        proxy.telnet_command.clear();
+        if matches!(
+            proxy.kind,
+            crate::ssh_proxy::Kind::LocalCommand
+                | crate::ssh_proxy::Kind::SshCommand
+                | crate::ssh_proxy::Kind::Telnet
+        ) {
+            profile.file_proxy = None;
+            profile.terminal_proxy = false;
+        }
+    }
+}
+
+pub(crate) fn validate_host_endpoint(host: &str) -> Result<()> {
+    let trimmed = host.trim();
+    if trimmed.is_empty() || host.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+        bail!(crate::i18n::text("msg.d3965a29ac061db4"));
+    }
+    let bare = trimmed
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if bare.is_empty()
+        || bare.starts_with('-')
+        || bare.contains(['[', ']'])
+        || !bare
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-:".contains(&byte))
     {
+        bail!(crate::i18n::text("msg.d3965a29ac061db4"));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_user(user: &str) -> Result<()> {
+    if user.starts_with('-')
+        || user.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+        || user
+            .bytes()
+            .any(|byte| !byte.is_ascii_alphanumeric() && !b"._-".contains(&byte))
+    {
+        bail!(CatalogError::Text("msg.ccda0a91822a4a55"));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_jump(jump: &str) -> Result<()> {
+    if !jump.is_empty() {
+        for hop in jump.split(',') {
+            let address = hop.strip_prefix("ssh://").unwrap_or(hop);
+            if address.is_empty()
+                || address.starts_with('-')
+                || !address.bytes().all(|byte| host_byte(byte) || byte == b'@')
+            {
+                bail!(CatalogError::Text("msg.efa5810c0962c6e7"));
+            }
+            let host_part = if let Some((hop_user, hop_host)) = address.split_once('@') {
+                if hop_user.is_empty() || hop_user.starts_with('-') || hop_host.contains('@') {
+                    bail!(CatalogError::Text("msg.efa5810c0962c6e7"));
+                }
+                hop_host
+            } else {
+                address
+            };
+            let bare_host = host_part
+                .strip_prefix('[')
+                .and_then(|value| value.split_once(']').map(|(h, _)| h))
+                .unwrap_or_else(|| host_part.split_once(':').map(|(h, _)| h).unwrap_or(host_part));
+            if bare_host.is_empty() || bare_host.starts_with('-') || bare_host.contains(['[', ']'])
+            {
+                bail!(CatalogError::Text("msg.efa5810c0962c6e7"));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_key(key: &str) -> Result<()> {
+    if key.chars().any(char::is_control) {
+        bail!(CatalogError::Text("msg.0785be38b84734cc"));
+    }
+    Ok(())
+}
+
+fn validate(profile: &mut Session) -> Result<()> {
+    if profile.file_proxy.as_ref().is_some_and(|p| {
+        matches!(
+            p.kind,
+            crate::ssh_proxy::Kind::LocalCommand
+                | crate::ssh_proxy::Kind::SshCommand
+                | crate::ssh_proxy::Kind::Telnet
+        )
+    }) {
         bail!(CatalogError::Text("msg.65d37567ba668f19"));
     }
-    profile.startup_macro = None;
-    profile.shortcut_id = None;
+    sanitize_profile(profile);
     profile.name = profile.name.trim().into();
     profile.group = profile.group.trim().into();
     profile.fixed_title = profile.fixed_title.trim().into();
@@ -454,25 +555,10 @@ fn validate(profile: &mut Session) -> Result<()> {
             bail!(CatalogError::Text("msg.0785be38b84734cc"));
         }
     }
-    if !profile.host.bytes().all(host_byte)
-        || profile
-            .user
-            .bytes()
-            .any(|byte| !byte.is_ascii_alphanumeric() && !b"._-".contains(&byte))
-    {
-        bail!(CatalogError::Text("msg.ccda0a91822a4a55"));
-    }
-    if !profile.jump.is_empty() {
-        for hop in profile.jump.split(',') {
-            let address = hop.strip_prefix("ssh://").unwrap_or(hop);
-            if address.is_empty()
-                || address.starts_with('-')
-                || !address.bytes().all(|byte| host_byte(byte) || byte == b'@')
-            {
-                bail!(CatalogError::Text("msg.efa5810c0962c6e7"));
-            }
-        }
-    }
+    validate_host_endpoint(&profile.host)?;
+    validate_user(&profile.user)?;
+    validate_jump(&profile.jump)?;
+    validate_key(&profile.key)?;
     profile.validate_file_proxy()?;
     profile.validate_command()?;
     Ok(())
@@ -484,8 +570,7 @@ fn host_byte(byte: u8) -> bool {
 
 fn write_catalog(path: &Path, mut profiles: Vec<Session>) -> Result<()> {
     for profile in &mut profiles {
-        profile.startup_macro = None;
-        profile.shortcut_id = None;
+        sanitize_profile(profile);
     }
     let path = crate::transfer_stage::local_destination(path)?;
     let body = serde_json::to_vec_pretty(&Catalog {

@@ -34,9 +34,14 @@ impl Transfer<'_> {
         if !stat.is_dir() {
             bail!(crate::tr_format!("msg.d0d36e9768f58179", child_remote = remote));
         }
-        let mut directory = self.sftp.opendir(Path::new(remote))?;
+        let names = collect_remote_names(
+            || Ok(self.sftp.opendir(Path::new(remote))?),
+            |directory| Ok(next_remote_entry(directory)?.map(|(name, _)| name)),
+            self.stop,
+            &self.request.cancel,
+        )?;
         let mut bytes = 0u64;
-        while let Some((name, _)) = next_remote_entry(&mut directory)? {
+        for name in names {
             bytes = bytes.saturating_add(self.download_size(&remote_child(remote, &name)?, depth + 1)?);
         }
         Ok(bytes)
@@ -133,8 +138,13 @@ impl Transfer<'_> {
             Err(error) if error.kind() == ErrorKind::NotFound => fs::create_dir(local)?,
             Err(error) => return Err(error.into()),
         }
-        let mut directory = self.sftp.opendir(Path::new(remote))?;
-        while let Some((name, _)) = next_remote_entry(&mut directory)? {
+        let names = collect_remote_names(
+            || Ok(self.sftp.opendir(Path::new(remote))?),
+            |directory| Ok(next_remote_entry(directory)?.map(|(name, _)| name)),
+            self.stop,
+            &self.request.cancel,
+        )?;
+        for name in names {
             check_cancel(self.stop, &self.request.cancel)?;
             let child_remote = remote_child(remote, &name)?;
             let stat = remote_metadata(self.sftp, &child_remote)?
@@ -251,6 +261,22 @@ impl Transfer<'_> {
     }
 }
 
+fn collect_remote_names<H>(
+    open: impl FnOnce() -> Result<H>,
+    mut next: impl FnMut(&mut H) -> Result<Option<String>>,
+    stop: &AtomicBool,
+    cancel: &AtomicBool,
+) -> Result<Vec<String>> {
+    let mut directory = open()?;
+    let mut names = Vec::new();
+    while let Some(name) = next(&mut directory)? {
+        check_cancel(stop, cancel)?;
+        names.push(name);
+    }
+    drop(directory);
+    Ok(names)
+}
+
 pub(super) fn next_remote_entry(directory: &mut ssh2::File) -> Result<Option<(String, FileStat)>> {
     loop {
         match directory.readdir() {
@@ -360,5 +386,7 @@ pub(crate) fn local_link(metadata: &Metadata) -> bool {
         metadata.file_type().is_symlink()
     }
 }
+
+
 
 

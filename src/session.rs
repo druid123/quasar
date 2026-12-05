@@ -247,11 +247,16 @@ impl Session {
             ]);
         }
         let mut used_global_proxy = false;
+        let mut proxy_env = CommandBuilder::new("ssh");
         if !self.terminal_proxy {
-            let mut environment = CommandBuilder::new("ssh");
+            let bare_host = self
+                .host
+                .strip_prefix('[')
+                .and_then(|host| host.strip_suffix(']'))
+                .unwrap_or(&self.host);
             if let Some(option) = crate::network_proxy::ssh_option(
-                &mut environment,
-                &self.host,
+                &mut proxy_env,
+                bare_host,
                 self.port,
                 &self.jump,
             )? {
@@ -264,22 +269,24 @@ impl Session {
             !self.terminal_proxy && !used_global_proxy,
         )?;
         if !self.terminal_proxy {
-            let _ =
-                crate::network_proxy::ssh_option(&mut command, &self.host, self.port, &self.jump)?;
+            if used_global_proxy {
+                command.env_remove("QZARTEC_PROXY_PASSWORD");
+                command.env_remove("QZARTEC_PROXY_ROUTE");
+                command.env_remove("QZARTEC_PROXY_HOPS");
+                command.env_remove("QZARTEC_PROXY_TARGET");
+            } else {
+                for key in ["QZARTEC_PROXY_ROUTE", "QZARTEC_PROXY_PASSWORD"] {
+                    if let Some(value) = proxy_env.get_env(key) {
+                        command.env(key, value);
+                    }
+                }
+            }
         }
         Ok(command)
     }
 
     pub fn validate_endpoint(&self) -> Result<()> {
-        if self.host.trim().is_empty()
-            || self.host.starts_with('-')
-            || self
-                .host
-                .chars()
-                .any(|ch| ch.is_whitespace() || ch.is_control())
-        {
-            bail!(crate::i18n::text("msg.d3965a29ac061db4"));
-        }
+        crate::session_catalog::validate_host_endpoint(&self.host)?;
         if self.port == 0 {
             bail!(crate::i18n::text("msg.2af34bb75ec9e63f"));
         }
@@ -288,6 +295,9 @@ impl Session {
 
     fn command_base(&self, options: &[String], use_native_jump: bool) -> Result<CommandBuilder> {
         self.validate_endpoint()?;
+        crate::session_catalog::validate_user(&self.user)?;
+        crate::session_catalog::validate_jump(&self.jump)?;
+        crate::session_catalog::validate_key(&self.key)?;
         self.options.validate()?;
         if self.vault_certificate.is_some() {
             bail!(crate::i18n::text("msg.909f7edeecda4263"));

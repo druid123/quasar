@@ -101,7 +101,7 @@ pub(crate) fn describe(protocol: &str, original: &str) -> String {
             );
         }
     }
-    if protocol == "SMB / NFS" {
+    if matches!(protocol, "SMB / NFS" | "SMB" | "NFS") {
         for (marker, hint) in [
             ("nfs3err_noent", crate::i18n::text("msg.dc4b5bfb5b5e5f68")),
             ("nfs3err_acces", crate::i18n::text("msg.d4952cc990bf307b")),
@@ -172,7 +172,7 @@ pub(crate) fn describe(protocol: &str, original: &str) -> String {
             }
         }
     }
-    if protocol == "FTP" {
+    if matches!(protocol, "FTP" | "FTP/FTPS") {
         let ftp_hint = if code(530) {
             Some(crate::i18n::text("msg.e6988474b2065bf0"))
         } else if code(425) || code(426) {
@@ -267,7 +267,7 @@ pub(crate) fn describe(protocol: &str, original: &str) -> String {
             );
         }
     }
-    if protocol == "Serial / Telnet / TCP" {
+    if matches!(protocol, "Serial / Telnet / TCP" | "Serial" | "Telnet" | "TCP") {
         let serial_hint = if code(2) || code(3) {
             Some(crate::i18n::text("msg.8e08814a2d27f3e2"))
         } else if code(87) {
@@ -307,9 +307,9 @@ pub(crate) fn describe(protocol: &str, original: &str) -> String {
         crate::i18n::text("msg.9b58e9f297e4f227")
     } else if protocol == "S3" {
         crate::i18n::text("msg.a814dc43f48373a8")
-    } else if protocol == "FTP" {
+    } else if matches!(protocol, "FTP" | "FTP/FTPS") {
         crate::i18n::text("msg.9d03c924d5485f0e")
-    } else if protocol == "SMB / NFS" {
+    } else if matches!(protocol, "SMB / NFS" | "SMB" | "NFS") {
         crate::i18n::text("msg.c05e1e8ecef49a7a")
     } else if protocol == "RDP" {
         if text.contains("logon")
@@ -323,7 +323,7 @@ pub(crate) fn describe(protocol: &str, original: &str) -> String {
         }
     } else if protocol == "VNC" {
         crate::i18n::text("msg.6d7b362741271509")
-    } else if protocol == "Serial / Telnet / TCP" {
+    } else if matches!(protocol, "Serial / Telnet / TCP" | "Serial" | "Telnet" | "TCP") {
         crate::i18n::text("msg.283c6398ffd57a1e")
     } else if text.contains("authentication")
         || text.contains("auth fail")

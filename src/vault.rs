@@ -395,6 +395,7 @@ struct Response {
     readout: Option<Readout>,
     written_record: Option<(String, String)>,
     cleared_certificate_refs: Vec<String>,
+    preserve_remembered_for_factors: bool,
 }
 
 pub struct Retrieved {
@@ -753,8 +754,23 @@ fn refresh_remembered(unlocked: &mut Unlocked) {
 }
 
 fn save_remembered(unlocked: &mut Unlocked, password: &str) -> Result<()> {
-    let entry = master_keyring::entry()?;
-    master_keyring::save(&entry, password)?;
+    save_remembered_to(unlocked, password, None)
+}
+
+fn save_remembered_to(
+    unlocked: &mut Unlocked,
+    password: &str,
+    entry: Option<&keyring::Entry>,
+) -> Result<()> {
+    let owned;
+    let entry = match entry {
+        Some(entry) => entry,
+        None => {
+            owned = master_keyring::entry()?;
+            &owned
+        }
+    };
+    master_keyring::save(entry, password)?;
     unlocked.remembered = true;
     Ok(())
 }
@@ -812,12 +828,39 @@ fn unlock_manual(
     remember: bool,
     check_cancelled: &impl Fn() -> Result<()>,
 ) -> Result<()> {
+    unlock_manual_with_entry(
+        state,
+        password,
+        create,
+        factors,
+        remember,
+        None,
+        check_cancelled,
+    )
+}
+
+fn unlock_manual_with_entry(
+    state: &mut Option<Unlocked>,
+    password: Zeroizing<String>,
+    create: bool,
+    factors: &[PathBuf],
+    remember: bool,
+    saved_entry: Option<&keyring::Entry>,
+    check_cancelled: &impl Fn() -> Result<()>,
+) -> Result<()> {
     let use_saved = !factors.is_empty() && password.is_empty();
     let password = if use_saved {
-        let entry = master_keyring::entry()?;
-        let saved = master_keyring::read(&entry)?.ok_or(VaultAuthenticationFailed)?;
+        let owned;
+        let entry = match saved_entry {
+            Some(entry) => entry,
+            None => {
+                owned = master_keyring::entry()?;
+                &owned
+            }
+        };
+        let saved = master_keyring::read(entry)?.ok_or(VaultAuthenticationFailed)?;
         if saved.is_empty() {
-            let _ = master_keyring::delete(&entry);
+            let _ = master_keyring::delete(entry);
             return Err(anyhow::Error::new(VaultAuthenticationFailed));
         }
         saved
@@ -829,12 +872,17 @@ fn unlock_manual(
     if use_saved {
         unlocked.remembered = true;
     } else if !create && !remember {
-        if let Ok(entry) = master_keyring::entry() {
-            match master_keyring::read(&entry) {
+        let owned = if saved_entry.is_none() {
+            master_keyring::entry().ok()
+        } else {
+            None
+        };
+        if let Some(entry) = saved_entry.or(owned.as_ref()) {
+            match master_keyring::read(entry) {
                 Ok(Some(saved)) => {
                     if bool::from(saved.as_bytes().ct_eq(password.as_bytes())) {
                         unlocked.remembered = true;
-                    } else if master_keyring::delete(&entry).is_ok() {
+                    } else if master_keyring::delete(entry).is_ok() {
                         unlocked.remembered = false;
                     } else {
                         unlocked.remembered = true;
@@ -849,18 +897,28 @@ fn unlock_manual(
     let unlocked = state.as_mut().unwrap();
     if remember {
         check_cancelled()?;
-        save_remembered(unlocked, &password)?;
+        save_remembered_to(unlocked, &password, saved_entry)?;
         if check_cancelled().is_err() {
             if create {
-                if let Ok(entry) = master_keyring::entry() {
-                    let _ = master_keyring::delete(&entry);
+                let owned = if saved_entry.is_none() {
+                    master_keyring::entry().ok()
+                } else {
+                    None
+                };
+                if let Some(entry) = saved_entry.or(owned.as_ref()) {
+                    let _ = master_keyring::delete(entry);
                 }
             }
             check_cancelled()?;
         }
     } else if create {
-        if let Ok(entry) = master_keyring::entry() {
-            let _ = master_keyring::delete(&entry);
+        let owned = if saved_entry.is_none() {
+            master_keyring::entry().ok()
+        } else {
+            None
+        };
+        if let Some(entry) = saved_entry.or(owned.as_ref()) {
+            let _ = master_keyring::delete(entry);
         }
     }
     Ok(())
@@ -1455,6 +1513,10 @@ impl Manager {
                             &message.command, Command::RemoveSshCertificate(_) | Command::RetryCertificateCleanup
                         );
                         let is_lock_command = matches!(&message.command, Command::Lock);
+                        let is_unlock_with_files =
+                            matches!(&message.command, Command::UnlockWithFiles(..));
+                        let is_passive_status =
+                            matches!(&message.command, Command::Status | Command::SyncExternal);
                         let written_record = match &message.command {
                             Command::Put(record) => Some((record.key.clone(), record.label.clone())),
                             _ => None,
@@ -1492,6 +1554,15 @@ impl Manager {
                                 }
                             }
                         }
+                        let preserve_remembered_for_factors = if state.is_some() {
+                            false
+                        } else if is_passive_status {
+                            true
+                        } else if is_unlock_with_files {
+                            matches!(&result, Err(error) if !error.is::<VaultAuthenticationFailed>())
+                        } else {
+                            false
+                        };
                         let (readout, error) = match result {
                             Ok(value) => (value, String::new()),
                             Err(e) => (None, format!("{e:#}")),
@@ -1505,6 +1576,7 @@ impl Manager {
                                 readout,
                                 written_record,
                                 cleared_certificate_refs,
+                                preserve_remembered_for_factors,
                             })
                             .is_err()
                         {
@@ -1521,6 +1593,7 @@ impl Manager {
                                 readout: None,
                                 written_record: None,
                                 cleared_certificate_refs: Vec::new(),
+                                preserve_remembered_for_factors: false,
                             });
                         }
                     }
@@ -2005,6 +2078,7 @@ impl Manager {
             self.busy = false;
             self.locking = false;
             self.auto_unlock_pending = false;
+            let previous_remembered_for_factors = self.remembered_for_factors;
             if !response.snapshot.unlocked {
                 self.clear_fields();
             }
@@ -2050,7 +2124,14 @@ impl Manager {
                 self.visible = true;
             }
             if !self.state.unlocked {
-                self.remembered_for_factors = matches!(response.readout, Some(Readout::RememberedForFactors));
+                self.remembered_for_factors = match response.readout {
+                    Some(Readout::RememberedForFactors) => true,
+                    _ => {
+                        response.preserve_remembered_for_factors
+                            && previous_remembered_for_factors
+                            && self.state.key_files
+                    }
+                };
             } else {
                 if let Some(value) = response
                     .readout

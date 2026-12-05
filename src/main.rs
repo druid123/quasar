@@ -1720,12 +1720,7 @@ impl App {
             let key = item.key();
             let label = crate::i18n::text(key);
             match item {
-                Setting::Appearance => {
-                    if navigation_menu::window_item(ui, label, self.appearance.setup_open(), true).clicked() {
-                        self.appearance.open_setup();
-                        ui.close_menu();
-                    }
-                }
+                Setting::Appearance => menu_item(ui, key, &mut self.appearance.visible),
                 Setting::Language => navigation_menu::language(ui),
                 Setting::Vault => {
                     let shown = self.vault.is_window_shown();
@@ -2582,10 +2577,14 @@ impl App {
     }
 
     fn close_terminal_tab(&mut self, id: u64) {
+        self.close_terminal_tab_inner(id, false);
+    }
+
+    fn close_terminal_tab_inner(&mut self, id: u64, force: bool) {
         let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
             return;
         };
-        if self.tabs[index].pinned {
+        if !force && self.tabs[index].pinned {
             return;
         }
         self.ai.disable(id);
@@ -2756,7 +2755,7 @@ impl App {
         self.workspace_tabs.report_restoration(restore.failures);
     }
 
-    fn save_pinned_tabs(&self) {
+    fn collect_pinned_snapshot(&self) -> workspace_tabs::Snapshot {
         let mut snapshot = workspace_tabs::Snapshot::default();
         for tab in &self.tabs {
             if !tab.pinned {
@@ -2770,10 +2769,31 @@ impl App {
                 });
             }
         }
+        if let Some(restore) = &self.restoring_tabs {
+            for (index, tab) in &restore.pending {
+                if let Some(meta) = restore.tab_meta.get(*index).filter(|meta| meta.pinned) {
+                    snapshot.tabs.push(tab.clone());
+                    snapshot.tab_meta.push(meta.clone());
+                }
+            }
+        }
         if !snapshot.tabs.is_empty() {
             snapshot.selected = Some(0);
         }
-        workspace_tabs::save_pinned(&snapshot);
+        snapshot
+    }
+
+    fn save_pinned_tabs(&mut self) {
+        let snapshot = self.collect_pinned_snapshot();
+        self.workspace_tabs.save_pinned_tabs(snapshot);
+    }
+
+    fn save_pinned_tabs_on_exit(&mut self) {
+        if self.workspace_tabs.is_secondary_instance() || self.restoring_tabs.is_some() {
+            return;
+        }
+        self.save_pinned_tabs();
+        self.workspace_tabs.flush_pinned();
     }
 
     fn observe_workspace(&mut self, ctx: &egui::Context) {
@@ -2817,7 +2837,7 @@ impl App {
                 .guard_clean_exit(ui_dialogs::application_exit_generation(ctx))
             {
                 workspace_tabs::CloseGate::Ready => {
-                    self.save_pinned_tabs();
+                    self.save_pinned_tabs_on_exit();
                     self.files.flush_recent_directories();
                     self.vnc.flush();
                     self.rdp.flush();
@@ -2953,7 +2973,7 @@ impl App {
         }
     }
 
-    fn show_workspace_ui(&mut self, ctx: &egui::Context) -> Option<bool> {
+    fn show_workspace_ui(&mut self, ctx: &egui::Context) -> bool {
         let compact = ctx.screen_rect().width() < 850.;
         egui::TopBottomPanel::top("brand").show(ctx, |ui| {
             render_main_window_header(
@@ -2972,13 +2992,7 @@ impl App {
                 self.appearance.accent(),
             )
         {
-            self.rdp.checkpoint_activity(&mut self.connection_error_log);
-            let record_rdp = self.macros.recording_remote_for(macros::Target::Rdp(0));
-            self.rdp.show_with_broker(ctx, &mut self.vault, record_rdp, self.file_picker_broker.as_mut());
-            self.rdp.drain_recording(&mut self.macros);
-            self.rdp.collect_errors(&mut self.connection_error_log);
-            self.observe_workspace(ctx);
-            return None;
+            return false;
         }
         let short_terminal = ctx.screen_rect().height() < 420. && !self.tabs.is_empty();
         let mut layout_focus = false;
@@ -3631,7 +3645,7 @@ impl App {
                 self.error = crate::tr_format!("msg.f051603ab3026d2d", error = error);
             }
         }
-        Some(stopped_recording)
+        stopped_recording
     }
 
     fn show_status_bar(&mut self, ctx: &egui::Context, compact: bool, short_terminal: bool) -> bool {
@@ -4542,9 +4556,11 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        input_inject::release_all();
         for id in self.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>() {
-            self.close_terminal_tab(id);
+            self.close_terminal_tab_inner(id, true);
         }
+        self.workspace_tabs.flush_pinned();
         if !std::thread::panicking() {
             if let Err(error) = self.root_window_state.save() {
                 eprintln!("{error:#}");
@@ -5135,7 +5151,7 @@ impl App {
             .focused_client()
             .map(macros::Target::Vnc)
             .or_else(|| self.rdp.focused_client().map(macros::Target::Rdp));
-        if !terminal_keyboard_active && (macro_target.is_some() || remote_macro_target.is_some()) {
+        if !ui_dialogs::modal_is_open(ctx) && !self.command_palette.is_open() {
             if let Err(error) = self
                 .macros
                 .handle_hotkeys(ctx, macro_target, remote_macro_target)
@@ -5258,7 +5274,7 @@ impl App {
                         macros::Target::Vnc(id) => self.vnc.send_key(id, symbol, down),
                         macros::Target::Rdp(id) => self.rdp.send_key(id, symbol, down),
                         macros::Target::Window(_) | macros::Target::Desktop => {
-                            input_inject::key(symbol as u16, down)
+                            u16::try_from(symbol).is_ok_and(|vk| input_inject::key(vk, down))
                         }
                         macros::Target::Terminal(_) => false,
                     };
@@ -5336,10 +5352,8 @@ impl App {
         );
         let stopped_recording = if rdp_fullscreen {
             false
-        } else if let Some(stopped) = self.show_workspace_ui(ctx) {
-            stopped
         } else {
-            return;
+            self.show_workspace_ui(ctx)
         };
         if let Some(id) = self.pending_close {
             let mut decision = self.skip_tab_close_confirmation.then_some(true);
@@ -6138,6 +6152,9 @@ impl App {
         }
         self.review_workspace_shutdown(ctx);
         self.observe_workspace(ctx);
+        if let Some(error) = self.workspace_tabs.poll_pinned_error() {
+            self.error = error;
+        }
         if let Some(broker) = &mut self.file_picker_broker {
             broker.update(ctx);
         }
@@ -6170,7 +6187,7 @@ impl App {
                 });
         }
         crate::ui_widgets::show_notifications(ctx);
-        if hide_to_tray && !self.confirm_application_exit {
+        if hide_to_tray && !self.confirm_application_exit && self.tray.is_some() {
             ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Visible(false));
         }
     }

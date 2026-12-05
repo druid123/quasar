@@ -6,7 +6,8 @@ use cap_std::{
 use rand_core::{OsRng, RngCore};
 use sha2::{Digest, Sha256};
 use std::{
-    io::{self, BufRead, BufReader, Read, Write},
+    collections::HashMap,
+    io::{self, Read, Write},
     net::{IpAddr, SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     sync::{
@@ -20,6 +21,10 @@ use subtle::ConstantTimeEq;
 
 const MAX_UPLOAD_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_UPLOAD_DURATION: Duration = Duration::from_secs(900);
+const MAX_AUTH_FAILURES: u32 = 5;
+const AUTH_LOCKOUT_WINDOW: Duration = Duration::from_secs(60);
+const AUTH_FAILURE_DELAY: Duration = Duration::from_millis(200);
+const MAX_TRACKED_AUTH_IPS: usize = 1024;
 
 
 pub struct Server {
@@ -38,6 +43,93 @@ struct Settings {
     writable: bool,
     uploads: Mutex<std::collections::HashSet<PathBuf>>,
     upload_budget: (u64, Duration),
+    auth_failures: Mutex<HashMap<IpAddr, (u32, Instant)>>,
+}
+
+impl Settings {
+    fn is_rate_limited(&self, ip: IpAddr) -> bool {
+        let mut failures = self
+            .auth_failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(&(count, last)) = failures.get(&ip) {
+            if last.elapsed() < AUTH_LOCKOUT_WINDOW {
+                return count >= MAX_AUTH_FAILURES;
+            }
+            failures.remove(&ip);
+        }
+        false
+    }
+
+    fn record_auth_failure(&self, ip: IpAddr) -> bool {
+        let mut failures = self
+            .auth_failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = Instant::now();
+        if failures.len() >= MAX_TRACKED_AUTH_IPS {
+            failures.retain(|_, (_, last)| last.elapsed() < AUTH_LOCKOUT_WINDOW);
+            if failures.len() >= MAX_TRACKED_AUTH_IPS {
+                failures.clear();
+            }
+        }
+        let entry = failures.entry(ip).or_insert((0, now));
+        if entry.1.elapsed() >= AUTH_LOCKOUT_WINDOW {
+            *entry = (1, now);
+        } else {
+            entry.0 = entry.0.saturating_add(1);
+            entry.1 = now;
+        }
+        entry.0 >= MAX_AUTH_FAILURES
+    }
+
+    fn clear_auth_failures(&self, ip: IpAddr) {
+        let mut failures = self
+            .auth_failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        failures.remove(&ip);
+    }
+}
+
+struct ZeroizingControlReader {
+    stream: TcpStream,
+    buf: zeroize::Zeroizing<Vec<u8>>,
+    pos: usize,
+    cap: usize,
+}
+
+impl ZeroizingControlReader {
+    fn new(stream: TcpStream) -> Self {
+        Self {
+            stream,
+            buf: zeroize::Zeroizing::new(vec![0u8; 4096]),
+            pos: 0,
+            cap: 0,
+        }
+    }
+
+    fn get_ref(&self) -> &TcpStream {
+        &self.stream
+    }
+
+    fn get_mut(&mut self) -> &mut TcpStream {
+        &mut self.stream
+    }
+
+    fn read_byte(&mut self) -> io::Result<Option<u8>> {
+        if self.pos >= self.cap {
+            self.pos = 0;
+            self.cap = self.stream.read(&mut self.buf)?;
+            if self.cap == 0 {
+                return Ok(None);
+            }
+        }
+        let byte = self.buf[self.pos];
+        self.buf[self.pos] = 0;
+        self.pos += 1;
+        Ok(Some(byte))
+    }
 }
 
 impl Server {
@@ -77,6 +169,7 @@ impl Server {
             writable,
             uploads: Mutex::new(Default::default()),
             upload_budget,
+            auth_failures: Mutex::new(HashMap::new()),
         });
         let listener =
             TcpListener::bind(address).context(crate::server_text::Text("msg.9a6b9ac79fe6dc74"))?;
@@ -104,6 +197,10 @@ impl Server {
                         accept_errors = 0;
                     }
                     match accepted {
+                        Ok((mut socket, peer)) if settings.is_rate_limited(peer.ip()) => {
+                            let _ = socket.set_write_timeout(Some(Duration::from_millis(50)));
+                            let _ = socket.write_all(b"421 Too many failed login attempts\r\n");
+                        }
                         Ok((socket, peer)) if clients.len() < 12 => {
                             let settings = settings.clone();
                             let signal = signal.clone();
@@ -187,7 +284,7 @@ impl Drop for Server {
 }
 
 struct Session<'a> {
-    control: BufReader<TcpStream>,
+    control: ZeroizingControlReader,
     settings: &'a Settings,
     stop: &'a AtomicBool,
     peer: SocketAddr,
@@ -206,7 +303,7 @@ impl<'a> Session<'a> {
     ) -> Result<()> {
         configure(&socket)?;
         let mut session = Self {
-            control: BufReader::new(socket),
+            control: ZeroizingControlReader::new(socket),
             settings,
             stop,
             peer,
@@ -260,13 +357,24 @@ impl<'a> Session<'a> {
                     session.reply("331 Password required")?;
                 }
                 "PASS" => {
+                    if settings.is_rate_limited(session.peer.ip()) {
+                        session.reply("421 Too many failed login attempts")?;
+                        break;
+                    }
                     let supplied: [u8; 32] = Sha256::digest(argument.as_bytes()).into();
                     authenticated = user_matches & bool::from(supplied.ct_eq(&settings.password));
                     if authenticated {
                         attempts = 0;
+                        settings.clear_auth_failures(session.peer.ip());
                         session.reply("230 Logged in")?;
                     } else {
+                        let locked = settings.record_auth_failure(session.peer.ip());
+                        thread::sleep(AUTH_FAILURE_DELAY);
                         attempts += 1;
+                        if locked {
+                            session.reply("421 Too many failed login attempts")?;
+                            break;
+                        }
                         session.reply("530 Login incorrect")?;
                         if attempts >= 3 {
                             break;
@@ -664,7 +772,7 @@ fn configure(socket: &TcpStream) -> io::Result<()> {
 
 
 fn read_command_with_deadlines(
-    control: &mut BufReader<TcpStream>,
+    control: &mut ZeroizingControlReader,
     stop: &AtomicBool,
     idle_deadline: Instant,
     command_budget: Duration,
@@ -684,17 +792,16 @@ fn read_command_with_deadlines(
         control
             .get_ref()
             .set_read_timeout(Some(remaining.min(Duration::from_millis(100))))?;
-        let mut byte = [0];
-        match control.read(&mut byte) {
-            Ok(0) => break,
-            Ok(_) => {
+        match control.read_byte() {
+            Ok(None) => break,
+            Ok(Some(byte)) => {
                 if line.is_empty() {
                     let command_deadline = Instant::now() + command_budget;
                     deadline = absolute_deadline
                         .map_or(command_deadline, |absolute| command_deadline.min(absolute));
                 }
-                line.push(byte[0]);
-                if byte[0] == b'\n' {
+                line.push(byte);
+                if byte == b'\n' {
                     break;
                 }
             }

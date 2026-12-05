@@ -67,6 +67,34 @@ fn normalize_endpoint(endpoint: &str) -> String {
     endpoint.trim().to_ascii_lowercase()
 }
 
+pub(super) fn pin_key(
+    host: &str,
+    port: u16,
+    ssh: Option<&crate::session::Session>,
+) -> String {
+    let server_name = host
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(host);
+    let base = if server_name.contains(':') {
+        format!("[{server_name}]:{port}")
+    } else {
+        format!("{server_name}:{port}")
+    };
+    if let Some(ssh) = ssh {
+        let route = serde_json::to_vec(&(
+            "vnc-ssh",
+            crate::vault::profile_key(ssh),
+            &ssh.jump,
+            &ssh.file_proxy,
+        ))
+        .unwrap_or_default();
+        format!("{base}#ssh:{:x}", Sha256::digest(route))
+    } else {
+        base
+    }
+}
+
 pub fn pinned(endpoint: &str) -> Result<Option<String>> {
     let target = normalize_endpoint(endpoint);
     let pins: Vec<Pin> = crate::storage::load(CERTIFICATES)?;
@@ -104,6 +132,7 @@ fn remember(endpoint: &str, fingerprint: &str) -> Result<()> {
 pub struct Setup {
     pub server_name: String,
     pub endpoint: String,
+    pub pin_key: String,
     pub requests: SyncSender<Request>,
 }
 
@@ -115,6 +144,7 @@ struct Verifier {
     inner: Arc<WebPkiServerVerifier>,
     algorithms: WebPkiSupportedAlgorithms,
     endpoint: String,
+    pin_key: String,
     previous: Option<String>,
     requests: SyncSender<Request>,
     stop: Arc<AtomicBool>,
@@ -212,7 +242,7 @@ impl ServerCertVerifier for Verifier {
                 match wait_for_trust(&receive, &self.stop, TRUST_TIMEOUT) {
                     Some(Trust::Once) => Ok(ServerCertVerified::assertion()),
                     Some(Trust::Remember) => {
-                        remember(&self.endpoint, &fingerprint).map_err(save_error)?;
+                        remember(&self.pin_key, &fingerprint).map_err(save_error)?;
                         Ok(ServerCertVerified::assertion())
                     }
                     _ => Err(error),
@@ -270,11 +300,12 @@ where
     let inner = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
         .build()
         .map_err(|error| anyhow::anyhow!(TlsFailure::Verifier(error.to_string())))?;
-    let previous = pinned(&setup.endpoint)?;
+    let previous = pinned(&setup.pin_key)?;
     let verifier = Arc::new(Verifier {
         inner,
         algorithms: provider.signature_verification_algorithms,
         endpoint: setup.endpoint.clone(),
+        pin_key: setup.pin_key.clone(),
         previous,
         requests: setup.requests.clone(),
         stop: stop.clone(),

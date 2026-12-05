@@ -35,6 +35,7 @@ pub struct Server {
     pub token: Zeroizing<String>,
     worker: JoinHandle<()>,
     stop: Arc<AtomicBool>,
+    
 }
 
 impl Server {
@@ -63,14 +64,17 @@ impl Server {
         let stop = Arc::new(AtomicBool::new(false));
         let signal = stop.clone();
         let active_clients = Arc::new(AtomicUsize::new(0));
+        let worker_active_clients = active_clients.clone();
         let worker = thread::Builder::new()
             .name("codebase-telnet-server".into())
             .spawn(move || {
                 let deadline = Instant::now() + lifetime;
+                let mut clients: Vec<JoinHandle<()>> = Vec::new();
                 while !signal.load(Ordering::Relaxed) && Instant::now() < deadline {
+                    clients.retain(|client| !client.is_finished());
                     match listener.accept() {
                         Ok((mut socket, peer)) if peer.ip().is_loopback() => {
-                            let reserved = active_clients
+                            let reserved = worker_active_clients
                                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
                                     (count < MAX_CLIENTS).then_some(count + 1)
                                 })
@@ -81,17 +85,26 @@ impl Server {
                                 continue;
                             }
                             let slot = ClientSlot {
-                                active: active_clients.clone(),
+                                active: worker_active_clients.clone(),
                             };
                             let secret = secret.clone();
                             let signal = signal.clone();
                             let shell = shell.clone();
-                            let _ = thread::Builder::new()
+                            if let Ok(client) = thread::Builder::new()
                                 .name("codebase-telnet-client".into())
                                 .spawn(move || {
                                     let _slot = slot;
-                                    let _ = serve(socket, secret.as_bytes(), &signal, deadline, shell.as_ref());
-                                });
+                                    let _ = serve(
+                                        socket,
+                                        secret.as_bytes(),
+                                        &signal,
+                                        deadline,
+                                        shell.as_ref(),
+                                    );
+                                })
+                            {
+                                clients.push(client);
+                            }
                         }
                         Ok(_) => {}
                         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -110,12 +123,18 @@ impl Server {
                         Err(_) => break,
                     }
                 }
+                signal.store(true, Ordering::Relaxed);
+                drop(listener);
+                for client in clients {
+                    let _ = client.join();
+                }
             })?;
         Ok(Self {
             address,
             token,
             worker,
             stop,
+            
         })
     }
 
@@ -191,6 +210,7 @@ fn serve(
     socket.write_all(b"\r\n")?;
     let mut previous_cr = false;
     while live(stop, deadline) {
+        let mut queue_empty = false;
         for _ in 0..32 {
             match pty.events.try_recv() {
                 Ok(Event::Data(bytes)) => socket.write_all(&Decoder::escape(&bytes))?,
@@ -201,16 +221,28 @@ fn serve(
                     | Event::StatusExit(_)
                     | Event::StatusNamedPipe(_)
                     | Event::SshInfo(_)
+                    | Event::ShellNonce(_)
                     | Event::SshShellEnded,
                 ) => {}
                 Ok(Event::Closed) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     return Ok(())
                 }
                 Ok(Event::Error(error)) => bail!("{error}"),
-                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    queue_empty = true;
+                    break;
+                }
             }
         }
-        let Some(size) = receive(&mut socket, &mut buffer)? else {
+        let received = if queue_empty {
+            receive(&mut socket, &mut buffer)?
+        } else {
+            socket.set_nonblocking(true)?;
+            let result = receive(&mut socket, &mut buffer);
+            socket.set_nonblocking(false)?;
+            result?
+        };
+        let Some(size) = received else {
             continue;
         };
         if size == 0 {
@@ -229,7 +261,17 @@ fn serve(
             previous_cr = byte == b'\r';
         }
         if !input.is_empty() {
-            pty.write(&input)?;
+            let mut wait_attempts = 0u32;
+            while !pty.try_write(&input)? {
+                if !live(stop, deadline) {
+                    return Ok(());
+                }
+                wait_attempts += 1;
+                if wait_attempts > 200 {
+                    bail!(crate::i18n::text("msg.020c10f40a42a01a"));
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
         }
     }
     Ok(())

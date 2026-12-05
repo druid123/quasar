@@ -3,11 +3,19 @@ use crate::ui_widgets::{icon_button, Icon};
 use anyhow::{bail, Context, Result};
 use eframe::egui;
 
+#[derive(Clone)]
+pub(super) struct InlineRename {
+    pub(super) id: u64,
+    pub(super) name: String,
+    pub(super) folder: String,
+    pub(super) focus_pending: bool,
+}
+
 #[derive(Default)]
 pub(super) struct State {
     focus_name: bool,
     editor: Option<Draft>,
-    pub(super) rename: Option<(u64, String, String)>,
+    pub(super) rename: Option<InlineRename>,
     pub(super) remove: Option<u64>,
     run: Option<(Startup, u64, String, String)>,
     exit: bool,
@@ -57,6 +65,7 @@ struct Draft {
     saved_folder: String,
     hotkey: Option<u8>,
     saved_hotkey: Option<u8>,
+    global: bool,
     remote_protocol: Option<RemoteProtocol>,
     snapshot: Option<Vec<u8>>,
     close: bool,
@@ -75,6 +84,7 @@ impl Draft {
             saved_folder: item.folder.clone(),
             hotkey: item.hotkey,
             saved_hotkey: item.hotkey,
+            global: item.global,
             remote_protocol: item.remote_protocol,
             snapshot,
             close: false,
@@ -165,6 +175,7 @@ fn edit_action(
     action: &mut Action,
     choices: &[(u64, String)],
     focus: bool,
+    global: bool,
     remote_protocol: Option<RemoteProtocol>,
 ) {
     match action {
@@ -226,12 +237,20 @@ fn edit_action(
                 });
         }
         Action::Key { symbol, down } => {
-            let key = match remote_protocol {
-                Some(RemoteProtocol::Rdp) => format!("0x{symbol:04X}"),
-                _ => super::key_label(*symbol),
+            let key = if global {
+                super::vk_label(*symbol)
+            } else {
+                match remote_protocol {
+                    Some(RemoteProtocol::Rdp) => format!("0x{symbol:04X}"),
+                    _ => super::key_label(*symbol),
+                }
             };
             ui.label(key);
-            ui.add(egui::DragValue::new(symbol));
+            if global {
+                ui.add(egui::DragValue::new(symbol).range(1..=0xfe));
+            } else {
+                ui.add(egui::DragValue::new(symbol));
+            }
             ui.checkbox(down, crate::i18n::text("msg.f6cf996ceabeb2e1"));
         }
         Action::Pointer { x, y, buttons } => {
@@ -254,6 +273,7 @@ fn action_table(
     actions: &mut Vec<Action>,
     choices: &[(u64, String)],
     height: f32,
+    global: bool,
     remote_protocol: Option<RemoteProtocol>,
 ) {
     let focus_id = ui.id().with("macro-new-step-focus");
@@ -372,7 +392,7 @@ fn action_table(
                                         2 => Action::Text(String::new()),
                                         3 => Action::Call(choices[0].0),
                                         4 => Action::Key {
-                                            symbol: 0xff0d,
+                                            symbol: if global { 0x0d } else { 0xff0d },
                                             down: true,
                                         },
                                         5 => Action::Pointer {
@@ -425,6 +445,7 @@ fn action_table(
                                                     &mut actions[index],
                                                     choices,
                                                     focus_row == Some(index),
+                                                    global,
                                                     remote_protocol,
                                                 )
                                             },
@@ -466,6 +487,7 @@ fn move_sibling(items: &mut [Macro], id: u64, up: bool) -> bool {
 }
 
 impl Manager {
+    
     
     pub fn terminal_toolbar(&mut self, ui: &mut egui::Ui, target: Option<(u64, &str)>) {
         let idle = self.available_for_startup();
@@ -741,8 +763,12 @@ impl Manager {
                         .iter()
                         .find(|item| Some(item.id) == self.selected)
                     {
-                        self.sidebar.rename =
-                            Some((item.id, item.name.clone(), item.folder.clone()));
+                        self.sidebar.rename = Some(InlineRename {
+                            id: item.id,
+                            name: item.name.clone(),
+                            folder: item.folder.clone(),
+                            focus_pending: true,
+                        });
                     }
                 }
                 Some(3 | 4) => {
@@ -839,10 +865,14 @@ impl Manager {
         let editing_id = self.sidebar.editor.as_ref()
             .filter(|draft| draft.snapshot.is_some())
             .map(|draft| draft.id);
+        let editing_global = self.sidebar.editor.as_ref().map(|draft| draft.global);
         let choices: Vec<_> = self
             .library
             .iter()
-            .filter(|item| Some(item.id) != editing_id)
+            .filter(|item| {
+                Some(item.id) != editing_id
+                    && editing_global.is_none_or(|global| item.global == global)
+            })
             .map(|item| (item.id, item.name.clone()))
             .collect();
         let assigned: Vec<_> = self
@@ -955,7 +985,14 @@ impl Manager {
                         }
                         ui.separator();
                         let table_height = (body_height - 110.0).max(64.0);
-                        action_table(ui, &mut draft.actions, &choices, table_height, draft.remote_protocol);
+                        action_table(
+                            ui,
+                            &mut draft.actions,
+                            &choices,
+                            table_height,
+                            draft.global,
+                            draft.remote_protocol,
+                        );
                         if ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::S))
                             && !draft.name.trim().is_empty()
                         {
@@ -1121,6 +1158,14 @@ impl Manager {
                     self.sidebar_commit(updated)?;
                     if self.selected == Some(id) {
                         self.selected = None;
+                    }
+                    if self
+                        .sidebar
+                        .rename
+                        .as_ref()
+                        .is_some_and(|rename| rename.id == id)
+                    {
+                        self.sidebar.rename = None;
                     }
                     if self
                         .sidebar

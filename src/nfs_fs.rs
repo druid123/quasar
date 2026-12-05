@@ -12,14 +12,61 @@ use std::{
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Mutex, MutexGuard},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 const MAX_HANDLES: usize = 16_384;
 
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct FileIdentity {
+    dev: u64,
+    ino: u64,
+}
+
+#[cfg(unix)]
+impl FileIdentity {
+    fn from_file(file: &File) -> std::io::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = file.metadata()?;
+        Ok(Self {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+        })
+    }
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct FileIdentity {
+    volume_serial: u32,
+    file_index_high: u32,
+    file_index_low: u32,
+}
+
+#[cfg(windows)]
+impl FileIdentity {
+    fn from_file(file: &File) -> std::io::Result<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        };
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self {
+            volume_serial: info.dwVolumeSerialNumber,
+            file_index_high: info.nFileIndexHigh,
+            file_index_low: info.nFileIndexLow,
+        })
+    }
+}
+
 struct Node {
-    handle: Arc<same_file::Handle>,
+    identity: FileIdentity,
     parent: u64,
     name: OsString,
 }
@@ -30,6 +77,7 @@ struct Slot {
 }
 
 struct Namespace {
+    root: Dir,
     nodes: Vec<Slot>,
     free_slots: Vec<usize>,
     identities: HashMap<(u64, OsString), u64>,
@@ -262,19 +310,10 @@ impl Namespace {
         }
     }
 
-    fn directory(&self, id: u64) -> Result<Dir, nfsstat3> {
-        let file = self.node(id)?.handle.as_file();
-        if !file.metadata().map_err(io_error)?.is_dir() {
-            return Err(nfsstat3::NFS3ERR_NOTDIR);
-        }
-        Ok(Dir::from_std_file(file.try_clone().map_err(io_error)?))
-    }
-
-    fn open_child(&self, parent: u64, name: &OsString) -> Result<File, nfsstat3> {
-        let dir = self.directory(parent)?;
+    fn open_child_in_dir(dir: &Dir, name: &OsString) -> Result<File, nfsstat3> {
         let metadata = dir.symlink_metadata(name).map_err(io_error)?;
         if metadata.file_type().is_symlink() {
-            let file = crate::nfs_links::open(&dir, name).map_err(io_error)?;
+            let file = crate::nfs_links::open(dir, name).map_err(io_error)?;
             if !file.metadata().map_err(io_error)?.file_type().is_symlink() {
                 return Err(nfsstat3::NFS3ERR_STALE);
             }
@@ -291,15 +330,69 @@ impl Namespace {
         }
     }
 
-    fn register(&mut self, parent: u64, name: OsString, file: File) -> Result<u64, nfsstat3> {
+    fn directory(&self, id: u64) -> Result<Dir, nfsstat3> {
+        if id == 1 {
+            return self.root.try_clone().map_err(io_error);
+        }
+        let target = self.node(id)?;
+        let mut chain = Vec::new();
+        let mut current = id;
+        for _ in 0..MAX_HANDLES {
+            if current == 1 {
+                break;
+            }
+            let node = self.node(current)?;
+            chain.push(&node.name);
+            if node.parent == current {
+                return Err(nfsstat3::NFS3ERR_STALE);
+            }
+            current = node.parent;
+        }
+        if current != 1 {
+            return Err(nfsstat3::NFS3ERR_STALE);
+        }
+        let mut dir = self.root.try_clone().map_err(io_error)?;
+        for component in chain.into_iter().rev() {
+            let metadata = dir.symlink_metadata(component).map_err(io_error)?;
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(nfsstat3::NFS3ERR_NOTDIR);
+            }
+            dir = dir.open_dir(component).map_err(io_error)?;
+        }
+        let check = dir.try_clone().map_err(io_error)?.into_std_file();
+        if FileIdentity::from_file(&check).map_err(io_error)? != target.identity {
+            return Err(nfsstat3::NFS3ERR_STALE);
+        }
+        Ok(dir)
+    }
+
+    fn open_node(&self, id: u64) -> Result<File, nfsstat3> {
+        if id == 1 {
+            return Ok(self.root.try_clone().map_err(io_error)?.into_std_file());
+        }
+        let node = self.node(id)?;
+        let parent = self.directory(node.parent)?;
+        let file = Self::open_child_in_dir(&parent, &node.name)?;
+        if FileIdentity::from_file(&file).map_err(io_error)? != node.identity {
+            return Err(nfsstat3::NFS3ERR_STALE);
+        }
+        Ok(file)
+    }
+
+    fn open_child(&self, parent: u64, name: &OsString) -> Result<File, nfsstat3> {
+        let dir = self.directory(parent)?;
+        Self::open_child_in_dir(&dir, name)
+    }
+
+    fn register(&mut self, parent: u64, name: OsString, file: &File) -> Result<u64, nfsstat3> {
         let metadata = file.metadata().map_err(io_error)?;
         if !metadata.is_file() && !metadata.is_dir() && !metadata.file_type().is_symlink() {
             return Err(nfsstat3::NFS3ERR_NOTSUPP);
         }
-        let handle = Arc::new(same_file::Handle::from_file(file).map_err(io_error)?);
+        let identity = FileIdentity::from_file(file).map_err(io_error)?;
         let key = (parent, name.clone());
         if let Some(id) = self.identities.get(&key).copied() {
-            if self.node(id).is_ok_and(|node| node.handle == handle) {
+            if self.node(id).is_ok_and(|node| node.identity == identity) {
                 return Ok(id);
             }
             self.release_slot(id);
@@ -308,7 +401,7 @@ impl Namespace {
         let id = if let Some(index) = self.free_slots.pop() {
             let slot = &mut self.nodes[index];
             slot.node = Some(Node {
-                handle,
+                identity,
                 parent,
                 name,
             });
@@ -321,7 +414,7 @@ impl Namespace {
             self.nodes.push(Slot {
                 generation: 0,
                 node: Some(Node {
-                    handle,
+                    identity,
                     parent,
                     name,
                 }),
@@ -340,7 +433,8 @@ impl Namespace {
 
     fn writable_file(&self, id: u64) -> Result<File, nfsstat3> {
         let node = self.node(id)?;
-        let metadata = node.handle.as_file().metadata().map_err(io_error)?;
+        let parent = self.directory(node.parent)?;
+        let metadata = parent.symlink_metadata(&node.name).map_err(io_error)?;
         if metadata.is_dir() {
             return Err(nfsstat3::NFS3ERR_ISDIR);
         }
@@ -350,14 +444,12 @@ impl Namespace {
         let mut options = OpenOptions::new();
         options.read(true).write(true);
         regular_options(&mut options);
-        let file = self
-            .directory(node.parent)?
+        let file = parent
             .open_with(&node.name, &options)
             .map_err(io_error)?
             .into_std();
-        let candidate =
-            same_file::Handle::from_file(file.try_clone().map_err(io_error)?).map_err(io_error)?;
-        if candidate != *node.handle {
+        let candidate = FileIdentity::from_file(&file).map_err(io_error)?;
+        if candidate != node.identity {
             return Err(nfsstat3::NFS3ERR_STALE);
         }
         Ok(file)
@@ -376,9 +468,8 @@ impl Namespace {
             .open_with(&node.name, &options)
             .map_err(io_error)?
             .into_std();
-        let candidate =
-            same_file::Handle::from_file(file.try_clone().map_err(io_error)?).map_err(io_error)?;
-        if candidate != *node.handle {
+        let candidate = FileIdentity::from_file(&file).map_err(io_error)?;
+        if candidate != node.identity {
             return Err(nfsstat3::NFS3ERR_STALE);
         }
         Ok(file)
@@ -387,12 +478,15 @@ impl Namespace {
 
 impl FileSystem {
     pub fn new(root: &Path, writable: bool) -> anyhow::Result<Self> {
-        let root = Dir::open_ambient_dir(root, ambient_authority())?;
-        let handle = Arc::new(same_file::Handle::from_file(root.into_std_file())?);
+        let root_dir = Dir::open_ambient_dir(root, ambient_authority())?;
+        let root_file = root_dir.try_clone()?.into_std_file();
+        let identity = FileIdentity::from_file(&root_file)?;
+        drop(root_file);
         let mut identities = HashMap::new();
         identities.insert((1, OsString::from(".")), 1);
         Ok(Self {
             namespace: Mutex::new(Namespace {
+                root: root_dir,
                 nodes: vec![
                     Slot {
                         generation: 0,
@@ -401,7 +495,7 @@ impl FileSystem {
                     Slot {
                         generation: 0,
                         node: Some(Node {
-                            handle,
+                            identity,
                             parent: 1,
                             name: OsString::from("."),
                         }),
@@ -430,13 +524,10 @@ impl FileSystem {
 
     fn apply_attr(&self, ns: &Namespace, id: u64, attr: sattr3) -> Result<fattr3, nfsstat3> {
         #[cfg(not(windows))]
-        let node = ns.node(id)?;
+        let handle = ns.open_node(id)?;
         #[cfg(windows)]
-        let attribute_handle = ns.attribute_file(id)?;
-        #[cfg(windows)]
-        let file = &attribute_handle;
-        #[cfg(not(windows))]
-        let file = node.handle.as_file();
+        let handle = ns.attribute_file(id)?;
+        let file = &handle;
         let metadata = file.metadata().map_err(io_error)?;
         let symlink = metadata.file_type().is_symlink();
         if symlink
@@ -527,11 +618,12 @@ impl NFSFileSystem for FileSystem {
             return Ok(ns.node(dirid)?.parent);
         }
         let file = ns.open_child(dirid, &name)?;
-        ns.register(dirid, name, file)
+        ns.register(dirid, name, &file)
     }
 
     async fn getattr(&self, id: u64) -> Result<fattr3, nfsstat3> {
-        attributes(self.lock()?.node(id)?.handle.as_file(), id, self.writable)
+        let file = self.lock()?.open_node(id)?;
+        attributes(&file, id, self.writable)
     }
 
     async fn setattr(&self, id: u64, attr: sattr3) -> Result<fattr3, nfsstat3> {
@@ -541,13 +633,7 @@ impl NFSFileSystem for FileSystem {
     }
 
     async fn read(&self, id: u64, offset: u64, count: u32) -> Result<(Vec<u8>, bool), nfsstat3> {
-        let ns = self.lock()?;
-        let mut file = ns
-            .node(id)?
-            .handle
-            .as_file()
-            .try_clone()
-            .map_err(io_error)?;
+        let mut file = self.lock()?.open_node(id)?;
         let meta = file.metadata().map_err(io_error)?;
         if meta.is_dir() {
             return Err(nfsstat3::NFS3ERR_ISDIR);
@@ -603,7 +689,8 @@ impl NFSFileSystem for FileSystem {
         if !file.metadata().map_err(io_error)?.is_file() {
             return Err(nfsstat3::NFS3ERR_INVAL);
         }
-        let id = ns.register(dirid, name, file)?;
+        let id = ns.register(dirid, name, &file)?;
+        drop(file);
         Ok((id, self.apply_attr(&ns, id, attr)?))
     }
 
@@ -620,7 +707,7 @@ impl NFSFileSystem for FileSystem {
             .open_with(&name, &options)
             .map_err(io_error)?
             .into_std();
-        ns.register(dirid, name, file)
+        ns.register(dirid, name, &file)
     }
 
     async fn mkdir(&self, dirid: u64, name: &filename3) -> Result<(u64, fattr3), nfsstat3> {
@@ -631,11 +718,8 @@ impl NFSFileSystem for FileSystem {
         let directory = ns.directory(dirid)?;
         directory.create_dir(&name).map_err(io_error)?;
         let file = directory.open_dir(&name).map_err(io_error)?.into_std_file();
-        let id = ns.register(dirid, name, file)?;
-        Ok((
-            id,
-            attributes(ns.node(id)?.handle.as_file(), id, self.writable)?,
-        ))
+        let id = ns.register(dirid, name, &file)?;
+        Ok((id, attributes(&file, id, self.writable)?))
     }
 
     async fn remove(&self, dirid: u64, name: &filename3) -> Result<(), nfsstat3> {
@@ -675,15 +759,10 @@ impl NFSFileSystem for FileSystem {
         let source = ns.directory(from)?;
         let target = ns.directory(to)?;
         let file = ns.open_child(from, &name)?;
-        let id = ns.register(from, name.clone(), file)?;
-        if ns
-            .node(id)?
-            .handle
-            .as_file()
-            .metadata()
-            .map_err(io_error)?
-            .is_dir()
-        {
+        let is_dir = file.metadata().map_err(io_error)?.is_dir();
+        let id = ns.register(from, name.clone(), &file)?;
+        drop(file);
+        if is_dir {
             let mut ancestor = to;
             for _ in 0..MAX_HANDLES {
                 if ancestor == id {
@@ -697,12 +776,12 @@ impl NFSFileSystem for FileSystem {
             }
         }
         let old = match ns.open_child(to, &new_name) {
-            Ok(file) => Some(same_file::Handle::from_file(file).map_err(io_error)?),
+            Ok(file) => Some(FileIdentity::from_file(&file).map_err(io_error)?),
             Err(nfsstat3::NFS3ERR_NOENT) => None,
             Err(error) => return Err(error),
         };
-        let identity = ns.node(id)?.handle.clone();
-        if old.as_ref().is_some_and(|old| *old == *identity) {
+        let identity = ns.node(id)?.identity;
+        if old.is_some_and(|old| old == identity) {
             return Ok(());
         }
         source.rename(&name, &target, &new_name).map_err(io_error)?;
@@ -754,16 +833,18 @@ impl NFSFileSystem for FileSystem {
         names.sort_by(|a, b| a.0.cmp(&b.0));
         let mut entries = Vec::new();
         for (bytes, name) in names {
-            let file = match ns.open_child(dirid, &name) {
+            let file = match Namespace::open_child_in_dir(&directory, &name) {
                 Ok(file) => file,
                 Err(nfsstat3::NFS3ERR_NOENT) => continue,
                 Err(error) => return Err(error),
             };
-            let id = ns.register(dirid, name, file)?;
+            let id = ns.register(dirid, name, &file)?;
+            let attr = attributes(&file, id, self.writable)?;
+            drop(file);
             entries.push(DirEntry {
                 fileid: id,
                 name: bytes.into(),
-                attr: attributes(ns.node(id)?.handle.as_file(), id, self.writable)?,
+                attr,
             });
         }
         entries.sort_by_key(|entry| entry.fileid);
@@ -796,15 +877,17 @@ impl NFSFileSystem for FileSystem {
         let directory = ns.directory(dirid)?;
         crate::nfs_links::create(&directory, &name, &target).map_err(io_error)?;
         let file = ns.open_child(dirid, &name)?;
-        let id = ns.register(dirid, name, file)?;
+        let id = ns.register(dirid, name, &file)?;
+        drop(file);
         Ok((id, self.apply_attr(&ns, id, *attr)?))
     }
     async fn readlink(&self, id: u64) -> Result<nfspath3, nfsstat3> {
         let ns = self.lock()?;
+        let file = ns.open_node(id)?;
         let node = ns.node(id)?;
         let directory = ns.directory(node.parent)?;
-        let target = crate::nfs_links::read(node.handle.as_file(), &directory, &node.name)
-            .map_err(io_error)?;
+        let target =
+            crate::nfs_links::read(&file, &directory, &node.name).map_err(io_error)?;
         let bytes = wire_name(target.as_os_str())?;
         #[cfg(windows)]
         let bytes = String::from_utf8(bytes)

@@ -467,7 +467,7 @@ fn text(stream: &mut impl Read) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum Auth {
     None,
     Vnc,
@@ -569,6 +569,37 @@ fn negotiate(
     })
 }
 
+fn select_vencrypt_subtype(subtypes: &[u32], username: &str) -> Result<(u32, Auth, &'static str)> {
+    if !username.is_empty() && subtypes.contains(&262) {
+        Ok((262u32, Auth::Plain, AUTH_TLS_PLAIN_LABEL))
+    } else if subtypes.contains(&261) {
+        Ok((261, Auth::Vnc, AUTH_TLS_VNC_LABEL))
+    } else if subtypes.contains(&260) {
+        Ok((260, Auth::None, AUTH_TLS_NONE_LABEL))
+    } else if subtypes.iter().any(|subtype| (257..=259).contains(subtype)) {
+        bail!(RfbText("msg.db9fa50fc7be46ef"));
+    } else {
+        bail!(RfbFailure::Subtypes(subtypes.to_vec()));
+    }
+}
+
+fn encode_plain_auth(username: &str, password: &str) -> Result<Zeroizing<Vec<u8>>> {
+    const MAX_PLAIN_FIELD: usize = 64 * 1024;
+    if username.len() > MAX_PLAIN_FIELD || password.len() > MAX_PLAIN_FIELD {
+        bail!(RfbText("msg.5429a6f7f78e3b68"));
+    }
+    let user_len = u32::try_from(username.len())
+        .map_err(|_| anyhow::anyhow!(RfbText("msg.5429a6f7f78e3b68")))?;
+    let pass_len = u32::try_from(password.len())
+        .map_err(|_| anyhow::anyhow!(RfbText("msg.5429a6f7f78e3b68")))?;
+    let mut message = Zeroizing::new(Vec::with_capacity(8 + username.len() + password.len()));
+    message.extend(user_len.to_be_bytes());
+    message.extend(pass_len.to_be_bytes());
+    message.extend_from_slice(username.as_bytes());
+    message.extend_from_slice(password.as_bytes());
+    Ok(message)
+}
+
 fn vencrypt(
     stream: &mut TcpStream,
     options: &Options,
@@ -595,17 +626,7 @@ fn vencrypt(
         .chunks_exact(4)
         .map(|chunk| u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
         .collect();
-    let (subtype, auth, label) = if subtypes.contains(&261) {
-        (261u32, Auth::Vnc, AUTH_TLS_VNC_LABEL)
-    } else if subtypes.contains(&260) {
-        (260, Auth::None, AUTH_TLS_NONE_LABEL)
-    } else if subtypes.contains(&262) && !options.username.is_empty() {
-        (262, Auth::Plain, AUTH_TLS_PLAIN_LABEL)
-    } else if subtypes.iter().any(|subtype| (257..=259).contains(subtype)) {
-        bail!(RfbText("msg.db9fa50fc7be46ef"));
-    } else {
-        bail!(RfbFailure::Subtypes(subtypes));
-    };
+    let (subtype, auth, label) = select_vencrypt_subtype(&subtypes, &options.username)?;
     stream.write_all(&subtype.to_be_bytes())?;
     if byte(stream)? == 0 {
         bail!(RfbFailure::Subtype(subtype));
@@ -619,11 +640,20 @@ fn vencrypt(
         .and_then(|host| host.strip_suffix(']'))
         .unwrap_or(&options.host)
         .to_owned();
-    let endpoint = if server_name.contains(':') {
+    let base_endpoint = if server_name.contains(':') {
         format!("[{server_name}]:{}", options.port)
     } else {
         format!("{server_name}:{}", options.port)
     };
+    let endpoint = if let Some(ssh) = &options.ssh {
+        format!(
+            "{base_endpoint} (SSH {}@{}:{})",
+            ssh.user, ssh.host, ssh.port
+        )
+    } else {
+        base_endpoint
+    };
+    let pin_key = vnc_tls::pin_key(&options.host, options.port, options.ssh.as_ref());
     Ok(Negotiated {
         auth,
         minor,
@@ -631,6 +661,7 @@ fn vencrypt(
         tls: Some(vnc_tls::Setup {
             server_name,
             endpoint,
+            pin_key,
             requests: certificates.clone(),
         }),
     })
@@ -659,11 +690,7 @@ fn finish(
             stream.write_all(&challenge[..])?;
         }
         Auth::Plain => {
-            let mut message = Zeroizing::new(Vec::new());
-            message.extend((username.len() as u32).to_be_bytes());
-            message.extend_from_slice(username.as_bytes());
-            message.extend((password.len() as u32).to_be_bytes());
-            message.extend_from_slice(password.as_bytes());
+            let message = encode_plain_auth(username, password)?;
             stream.write_all(&message)?;
         }
         Auth::None => {}
@@ -990,32 +1017,53 @@ fn run_length(stream: &mut impl Read, remaining: usize) -> Result<usize> {
 }
 
 fn inflate_zrle(stream: &mut impl Read, decoder: &mut Decompress, rect: Rect) -> Result<Vec<u8>> {
-    let length = long(stream)? as usize;
-    if length > MAX_PIXELS * 4 + 1024 * 1024 {
-        bail!(RfbText("msg.39d64766071b8146"));
-    }
-    let mut encoded = Vec::new();
-    encoded.try_reserve_exact(length)?;
-    encoded.resize(length, 0);
-    stream.read_exact(&mut encoded)?;
     let tiles = ((rect.width as usize + 63) / 64) * ((rect.height as usize + 63) / 64);
     let limit = rect.width as usize * rect.height as usize * 4 + tiles * 512 + 64;
+    let max_compressed = limit
+        .saturating_add((limit / 16_384).saturating_mul(5))
+        .saturating_add(1024)
+        .min(MAX_PIXELS * 4 + 1024 * 1024);
+    let length = long(stream)? as usize;
+    if length > max_compressed {
+        bail!(RfbText("msg.39d64766071b8146"));
+    }
+    let mut limited = stream.by_ref().take(length as u64);
+    let mut input_buf = [0u8; 64 * 1024];
+    let mut in_pos = 0usize;
+    let mut in_len = 0usize;
     let mut decoded = Vec::new();
-    let mut position = 0usize;
     let mut chunk = [0u8; 64 * 1024];
     loop {
+        if in_pos == in_len && limited.limit() > 0 {
+            let read_len = loop {
+                match limited.read(&mut input_buf) {
+                    Ok(n) => break n,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error.into()),
+                }
+            };
+            if read_len == 0 {
+                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+            }
+            in_pos = 0;
+            in_len = read_len;
+        }
         let before_in = decoder.total_in();
         let before_out = decoder.total_out();
-        decoder.decompress(&encoded[position..], &mut chunk, FlushDecompress::Sync)?;
+        decoder.decompress(
+            &input_buf[in_pos..in_len],
+            &mut chunk,
+            FlushDecompress::Sync,
+        )?;
         let consumed = (decoder.total_in() - before_in) as usize;
         let produced = (decoder.total_out() - before_out) as usize;
-        position += consumed;
+        in_pos += consumed;
         if produced > limit.saturating_sub(decoded.len()) {
             bail!(RfbText("msg.e8dedc10553acdad"));
         }
         decoded.try_reserve(produced)?;
         decoded.extend_from_slice(&chunk[..produced]);
-        if position == encoded.len() && produced < chunk.len() {
+        if limited.limit() == 0 && in_pos == in_len && produced < chunk.len() {
             break;
         }
         if consumed == 0 && produced == 0 {

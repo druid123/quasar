@@ -3,6 +3,7 @@ use anyhow::{bail, Context, Result};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
+use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum Direction {
@@ -125,7 +126,7 @@ const STABLE_TUNNEL_UPTIME: Duration = Duration::from_secs(60);
 struct Entry {
     definition: Definition,
     process: Option<Terminal>,
-    reply: String,
+    reply: Zeroizing<String>,
     desired: bool,
     retries: u16,
     started_at: Option<Instant>,
@@ -139,7 +140,7 @@ impl Entry {
         Self {
             definition,
             process: None,
-            reply: String::new(),
+            reply: Zeroizing::new(String::new()),
             desired: false,
             retries: 0,
             started_at: None,
@@ -155,7 +156,7 @@ impl Entry {
         self.retries = 0;
         self.started_at = None;
         self.archive_process();
-        self.reply.clear();
+        self.reply.zeroize();
     }
 
     fn reset_retries_if_stable(&mut self, now: Instant) {
@@ -195,7 +196,7 @@ impl Entry {
 
     fn launch(&mut self, agent_socket: Option<&std::path::Path>) -> Result<()> {
         self.reconnect_due = None;
-        self.reply.clear();
+        self.reply.zeroize();
         self.archive_process();
         let result = self.definition.command().and_then(|mut command| {
             if let Some(socket) = agent_socket {
@@ -473,7 +474,7 @@ impl Manager {
                             });
                         ui.horizontal(|ui| {
                             let response = ui.add(
-                                egui::TextEdit::singleline(&mut entry.reply)
+                                egui::TextEdit::singleline(&mut *entry.reply)
                                     .password(true)
                                     .hint_text(crate::i18n::text("msg.02d00d98c0fcc83f")),
                             );
@@ -483,12 +484,10 @@ impl Manager {
                                 || (response.lost_focus()
                                     && ui.input(|i| i.key_pressed(egui::Key::Enter)));
                             if submit && !process.ended {
-                                let mut bytes = entry.reply.as_bytes().to_vec();
-                                bytes.push(13);
+                                let bytes = take_reply_payload(&mut entry.reply);
                                 if let Err(e) = process.write(&bytes) {
                                     self.error = e.to_string();
                                 }
-                                entry.reply.clear();
                             }
                         });
                         ui.small(crate::i18n::text("msg.e674e85d68901305"));
@@ -709,5 +708,15 @@ impl Manager {
         Ok(())
     }
 }
+
+fn take_reply_payload(reply: &mut Zeroizing<String>) -> Zeroizing<Vec<u8>> {
+    let mut bytes = Zeroizing::new(Vec::with_capacity(reply.len() + 1));
+    bytes.extend_from_slice(reply.as_bytes());
+    bytes.push(13);
+    reply.zeroize();
+    bytes
+}
+
+
 
 

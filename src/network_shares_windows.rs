@@ -20,14 +20,31 @@ fn current_remote(drive: &str) -> Option<String> {
     let end = buffer.iter().position(|c| *c == 0).unwrap_or(buffer.len());
     Some(String::from_utf16_lossy(&buffer[..end]))
 }
+fn normalize_host(host: &str) -> String {
+    let lowered = host.to_ascii_lowercase();
+    let candidate = lowered
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(&lowered);
+    if let Ok(ip) = candidate.parse::<std::net::Ipv6Addr>() {
+        return ip.to_string();
+    }
+    if let Some(literal) = candidate.strip_suffix(".ipv6-literal.net") {
+        let addr_part = literal.split('s').next().unwrap_or(literal);
+        if let Ok(ip) = addr_part.replace('-', ":").parse::<std::net::Ipv6Addr>() {
+            return ip.to_string();
+        }
+    }
+    lowered
+}
 fn normalized_target(value: &str) -> (String, String) {
     let value = value.replace('/', "\\");
     if let Some((host, path)) = value.split_once(":\\") {
-        return (host.to_ascii_lowercase(), path.trim_matches('\\').into());
+        return (normalize_host(host), path.trim_matches('\\').into());
     }
     let mut parts = value.trim_matches('\\').splitn(2, '\\');
     (
-        parts.next().unwrap_or("").to_ascii_lowercase(),
+        normalize_host(parts.next().unwrap_or("")),
         parts.next().unwrap_or("").trim_end_matches('\\').into(),
     )
 }
@@ -228,7 +245,8 @@ pub(super) fn connect(
         !cancel.load(Ordering::Relaxed),
         crate::i18n::text("msg.efdfb28539c04e04")
     );
-    crate::network_proxy::require_direct_transport(&profile.host, profile.protocol.label())?;
+    let direct_host = profile.canonical_host().unwrap_or(&profile.host);
+    crate::network_proxy::require_direct_transport(direct_host, profile.protocol.label())?;
     if profile.protocol == Protocol::Smb {
         let root = profile.smb_root();
         let mut remote = wide(&root);
@@ -287,7 +305,7 @@ pub(super) fn connect(
         let used = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
         ensure!(used != 0, crate::i18n::text("msg.11c7771823fa100d"));
         let drive = choose_drive(&profile.drive, used)?;
-        let lease = Lease::new(format!("{drive}:"), profile.unc(), true, true);
+        let lease = Lease::new(format!("{drive}:"), profile.nfs_target(), true, true);
         run(
             &mount,
             &profile.mount_args(drive)?,

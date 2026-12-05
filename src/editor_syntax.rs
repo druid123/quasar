@@ -1,6 +1,71 @@
 use eframe::egui;
-use std::sync::OnceLock;
-use syntect::parsing::{ParseState, ScopeStack, SyntaxSet};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    OnceLock,
+};
+use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxSet};
+
+const MAX_PARSE_LINE_BYTES: usize = 16 * 1024;
+
+struct ScopeMatchers {
+    comment: Scope,
+    string: Scope,
+    constant_numeric: Scope,
+    keyword: Scope,
+    storage: Scope,
+    constant_language: Scope,
+    entity_name_function: Scope,
+    support_function: Scope,
+    entity_other_attribute_name: Scope,
+    entity_name_type: Scope,
+    support_type: Scope,
+    entity_name_tag: Scope,
+    punctuation: Scope,
+}
+
+fn scope_matchers() -> &'static ScopeMatchers {
+    static MATCHERS: OnceLock<ScopeMatchers> = OnceLock::new();
+    MATCHERS.get_or_init(|| ScopeMatchers {
+        comment: Scope::new("comment").unwrap(),
+        string: Scope::new("string").unwrap(),
+        constant_numeric: Scope::new("constant.numeric").unwrap(),
+        keyword: Scope::new("keyword").unwrap(),
+        storage: Scope::new("storage").unwrap(),
+        constant_language: Scope::new("constant.language").unwrap(),
+        entity_name_function: Scope::new("entity.name.function").unwrap(),
+        support_function: Scope::new("support.function").unwrap(),
+        entity_other_attribute_name: Scope::new("entity.other.attribute-name").unwrap(),
+        entity_name_type: Scope::new("entity.name.type").unwrap(),
+        support_type: Scope::new("support.type").unwrap(),
+        entity_name_tag: Scope::new("entity.name.tag").unwrap(),
+        punctuation: Scope::new("punctuation").unwrap(),
+    })
+}
+
+fn scope_color(stack: &ScopeStack, colors: &crate::theme::ColorTheme) -> [u8; 3] {
+    let m = scope_matchers();
+    let has = |prefix: Scope| stack.scopes.iter().any(|&s| prefix.is_prefix_of(s));
+    if has(m.comment) {
+        colors.syntax.comment
+    } else if has(m.string) {
+        colors.syntax.string
+    } else if has(m.constant_numeric) {
+        colors.syntax.number
+    } else if has(m.keyword) || has(m.storage) || has(m.constant_language) {
+        colors.syntax.keyword
+    } else if has(m.entity_name_function)
+        || has(m.support_function)
+        || has(m.entity_other_attribute_name)
+    {
+        colors.syntax.function
+    } else if has(m.entity_name_type) || has(m.support_type) || has(m.entity_name_tag) {
+        colors.syntax.type_name
+    } else if has(m.punctuation) {
+        colors.syntax.operator
+    } else {
+        colors.foreground
+    }
+}
 
 pub const FORMATS: &[(&str, &str)] = &[
     ("Plain text", "txt"),
@@ -42,11 +107,19 @@ fn syntaxes() -> &'static SyntaxSet {
     SET.get_or_init(two_face::syntax::extra_newlines)
 }
 
-fn powershell(colors: &crate::theme::ColorTheme, text: &str, width: f32) -> egui::text::LayoutJob {
+fn powershell(
+    colors: &crate::theme::ColorTheme,
+    text: &str,
+    width: f32,
+    cancel: &AtomicBool,
+) -> Option<egui::text::LayoutJob> {
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = width;
     let mut offset = 0;
     while offset < text.len() {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
         let tail = &text[offset..];
         let first = tail.chars().next().unwrap();
         let mut end = offset + first.len_utf8();
@@ -177,7 +250,7 @@ fn powershell(colors: &crate::theme::ColorTheme, text: &str, width: f32) -> egui
         );
         offset = end;
     }
-    job
+    Some(job)
 }
 
 pub fn layout(
@@ -196,8 +269,22 @@ pub fn layout_colors(
     extension: &str,
     width: f32,
 ) -> egui::text::LayoutJob {
+    let cancel = AtomicBool::new(false);
+    layout_colors_cancellable(colors, text, extension, width, &cancel).unwrap_or_default()
+}
+
+pub fn layout_colors_cancellable(
+    colors: &crate::theme::ColorTheme,
+    text: &str,
+    extension: &str,
+    width: f32,
+    cancel: &AtomicBool,
+) -> Option<egui::text::LayoutJob> {
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
     if matches!(extension, "ps1" | "psm1" | "psd1") {
-        return powershell(colors, text, width);
+        return powershell(colors, text, width, cancel);
     }
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = width;
@@ -210,6 +297,17 @@ pub fn layout_colors(
     let mut stack = ScopeStack::new();
     let font = egui::FontId::monospace(14.0);
     for line in text.split_inclusive('\n') {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        if line.len() > MAX_PARSE_LINE_BYTES {
+            job.append(
+                line,
+                0.0,
+                egui::TextFormat::simple(font.clone(), crate::theme::rgb(colors.foreground)),
+            );
+            continue;
+        }
         let Ok(ops) = parser.parse_line(line, set) else {
             job.append(
                 line,
@@ -224,38 +322,7 @@ pub fn layout_colors(
             syntect::parsing::ScopeStackOp::Noop,
         ))) {
             if *position > offset {
-                let scopes = stack
-                    .scopes
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let color = if scopes.contains("comment") {
-                    colors.syntax.comment
-                } else if scopes.contains("string") {
-                    colors.syntax.string
-                } else if scopes.contains("constant.numeric") {
-                    colors.syntax.number
-                } else if scopes.contains("keyword")
-                    || scopes.contains("storage")
-                    || scopes.contains("constant.language")
-                {
-                    colors.syntax.keyword
-                } else if scopes.contains("entity.name.function")
-                    || scopes.contains("support.function")
-                    || scopes.contains("entity.other.attribute-name")
-                {
-                    colors.syntax.function
-                } else if scopes.contains("entity.name.type")
-                    || scopes.contains("support.type")
-                    || scopes.contains("entity.name.tag")
-                {
-                    colors.syntax.type_name
-                } else if scopes.contains("punctuation") {
-                    colors.syntax.operator
-                } else {
-                    colors.foreground
-                };
+                let color = scope_color(&stack, colors);
                 job.append(
                     &line[offset..*position],
                     0.0,
@@ -266,7 +333,7 @@ pub fn layout_colors(
             offset = *position;
         }
     }
-    job
+    Some(job)
 }
 
 

@@ -31,8 +31,10 @@ pub struct Manager {
 }
 impl Manager {
     
+    
     pub fn reset(&mut self) {
         self.authority.set_enabled(false);
+        self.authority.revoke();
         self.pending = None;
         self.committing = false;
         self.fetching = false;

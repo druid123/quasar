@@ -157,6 +157,7 @@ impl Appearance {
         }
     }
 
+    #[allow(dead_code)]
     pub fn setup_open(&self) -> bool {
         self.wizard_step.is_some()
     }

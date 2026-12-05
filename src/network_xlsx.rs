@@ -90,8 +90,7 @@ impl ExportTask {
                                         return Ok(false);
                                     }
                                     let rows = rows();
-                                    let parent =
-                                        path.parent().unwrap_or_else(|| std::path::Path::new("."));
+                                    let parent = parent_dir(&path);
                                     let temp = tempfile::tempdir_in(parent)?;
                                     let staged = temp.path().join("export");
                                     if xlsx {
@@ -148,8 +147,14 @@ impl Drop for ExportTask {
     }
 }
 
+fn parent_dir(path: &std::path::Path) -> &std::path::Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."))
+}
+
 fn write_tsv(path: &std::path::Path, rows: &[Vec<String>]) -> Result<()> {
-    let directory = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let directory = parent_dir(path);
     let mut output = tempfile::NamedTempFile::new_in(directory)?;
     output.write_all(&[0xef, 0xbb, 0xbf])?;
     for row in rows {
@@ -157,7 +162,9 @@ fn write_tsv(path: &std::path::Path, rows: &[Vec<String>]) -> Result<()> {
             if i > 0 {
                 output.write_all(b"\t")?;
             }
-            let value = if value.starts_with(['=', '+', '-', '@']) {
+            let value = if value.starts_with(['=', '+', '-', '@', '\t', '\r', '\n'])
+                || value.trim_start().starts_with(['=', '+', '-', '@'])
+            {
                 format!("'{value}")
             } else {
                 value.clone()
@@ -184,7 +191,9 @@ fn column_name(mut count: usize) -> String {
 fn xml(value: &str) -> String {
     value
         .chars()
-        .filter(|c| *c >= ' ' || matches!(c, '\n' | '\r' | '\t'))
+        .filter(|c| {
+            (*c >= ' ' || matches!(c, '\n' | '\r' | '\t')) && !matches!(*c, '\u{FFFE}' | '\u{FFFF}')
+        })
         .take(32767)
         .collect::<String>()
         .replace('&', "&amp;")
@@ -231,22 +240,25 @@ pub(crate) fn write(path: &std::path::Path, rows: &[Vec<String>]) -> Result<()> 
         ("xl/_rels/workbook.xml.rels", "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>"),
         ("xl/worksheets/sheet1.xml", sheet.as_str()),
     ];
-    let directory = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let directory = parent_dir(path);
     let mut output = tempfile::NamedTempFile::new_in(directory)?;
     let mut central = Vec::new();
+    let zip_limit_err = || anyhow::anyhow!(crate::network_diagnostics::NetworkError("msg.4fdcea46cdc5f884"));
     for (name, contents) in entries {
         let name = name.as_bytes();
         let data = contents.as_bytes();
-        let offset = output.stream_position()? as u32;
+        let offset = u32::try_from(output.stream_position()?).map_err(|_| zip_limit_err())?;
+        let data_len = u32::try_from(data.len()).map_err(|_| zip_limit_err())?;
+        let name_len = u16::try_from(name.len()).map_err(|_| zip_limit_err())?;
         let crc = crc32(data);
         output.write_all(&0x04034b50u32.to_le_bytes())?;
         for value in [20u16, 0, 0, 0, 0] {
             output.write_all(&value.to_le_bytes())?;
         }
-        for value in [crc, data.len() as u32, data.len() as u32] {
+        for value in [crc, data_len, data_len] {
             output.write_all(&value.to_le_bytes())?;
         }
-        output.write_all(&(name.len() as u16).to_le_bytes())?;
+        output.write_all(&name_len.to_le_bytes())?;
         output.write_all(&0u16.to_le_bytes())?;
         output.write_all(name)?;
         output.write_all(data)?;
@@ -254,23 +266,24 @@ pub(crate) fn write(path: &std::path::Path, rows: &[Vec<String>]) -> Result<()> 
         for value in [20u16, 20, 0, 0, 0, 0] {
             central.extend_from_slice(&value.to_le_bytes());
         }
-        for value in [crc, data.len() as u32, data.len() as u32] {
+        for value in [crc, data_len, data_len] {
             central.extend_from_slice(&value.to_le_bytes());
         }
-        for value in [name.len() as u16, 0, 0, 0, 0] {
+        for value in [name_len, 0, 0, 0, 0] {
             central.extend_from_slice(&value.to_le_bytes());
         }
         central.extend_from_slice(&0u32.to_le_bytes());
         central.extend_from_slice(&offset.to_le_bytes());
         central.extend_from_slice(name);
     }
-    let start = output.stream_position()? as u32;
+    let start = u32::try_from(output.stream_position()?).map_err(|_| zip_limit_err())?;
+    let central_len = u32::try_from(central.len()).map_err(|_| zip_limit_err())?;
     output.write_all(&central)?;
     output.write_all(&0x06054b50u32.to_le_bytes())?;
     for value in [0u16, 0, 5, 5] {
         output.write_all(&value.to_le_bytes())?;
     }
-    output.write_all(&(central.len() as u32).to_le_bytes())?;
+    output.write_all(&central_len.to_le_bytes())?;
     output.write_all(&start.to_le_bytes())?;
     output.write_all(&0u16.to_le_bytes())?;
     output.flush()?;

@@ -44,15 +44,22 @@ pub fn store(payload: &[u8]) -> Result<()> {
 }
 
 pub fn load() -> Result<Option<Vec<u8>>> {
-    if !exists() {
+    if crate::storage::is_temporary() || !exists() {
         return Ok(None);
     }
     imp::load()
 }
 
-pub fn forget() {
-    imp::forget();
+fn forget_with(is_temporary: bool, backend_forget: impl FnOnce()) {
+    if is_temporary || !exists() {
+        return;
+    }
+    backend_forget();
     remove_marker();
+}
+
+pub fn forget() {
+    forget_with(crate::storage::is_temporary(), imp::forget);
 }
 
 #[cfg(windows)]
@@ -331,6 +338,8 @@ mod imp {
     }
     pub fn forget() {}
 }
+
+
 
 
 

@@ -519,6 +519,12 @@ fn cache_guard(path: &Path, directory: bool) -> std::io::Result<std::fs::File> {
         use std::os::windows::fs::OpenOptionsExt;
         options.share_mode(3).custom_flags(0x02000000 | 0x00200000);
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let flags = libc::O_NOFOLLOW | if directory { libc::O_DIRECTORY } else { 0 };
+        options.custom_flags(flags);
+    }
     let file = options.open(path)?;
     let metadata = file.metadata()?;
     if cache_reparse(&metadata) || metadata.is_dir() != directory {

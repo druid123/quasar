@@ -3,7 +3,11 @@ use eframe::egui::{
     text::{CCursor, CCursorRange},
 };
 use std::ops::Range;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc::{self, Receiver},
+    Arc,
+};
 type Highlight = (
     String,
     String,
@@ -110,6 +114,16 @@ impl ToolStatus {
     }
 }
 
+struct SearchCache {
+    text_revision: u64,
+    find: String,
+    case_sensitive: bool,
+    whole_word: bool,
+    regex: bool,
+    matches: Vec<Range<usize>>,
+    regex_error: Option<String>,
+}
+
 #[derive(Default)]
 pub struct TextTools {
     search_open: bool,
@@ -133,13 +147,30 @@ pub struct TextTools {
     undo: Vec<String>,
     redo: Vec<String>,
     last: Option<String>,
+    text_revision: u64,
+    search_cache: Option<SearchCache>,
+    
     status: ToolStatus,
     layout_cache: Option<Highlight>,
-    parsing: Option<Receiver<Highlight>>,
+    parsing: Option<(
+        String,
+        String,
+        crate::theme::ColorTheme,
+        CancelOnDrop,
+        Receiver<Highlight>,
+    )>,
     formatting: Option<(
         String,
         Receiver<Result<String, crate::editor_format::FormatError>>,
     )>,
+}
+
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
 }
 
 impl TextTools {
@@ -171,6 +202,9 @@ impl TextTools {
     
     
     pub fn reset(&mut self) {
+        if let Some((_, _, _, cancel, _)) = &self.parsing {
+            cancel.0.store(true, Ordering::Relaxed);
+        }
         let font_size = self.font_size;
         *self = Self::default();
         self.line_numbers = true;
@@ -196,25 +230,27 @@ impl TextTools {
         }
         self.redo.clear();
     }
-    fn change(&mut self, text: &mut String, value: String) {
+    fn sync_text_revision(&mut self, text: &str) {
+        if self.last.as_deref() != Some(text) {
+            self.last = Some(text.to_owned());
+            self.text_revision = self.text_revision.wrapping_add(1);
+        }
+    }
+    fn change(&mut self, text: &mut String, value: String) -> bool {
         if value.len() > super::MAX_BYTES as usize {
             self.status = ToolStatus::Phrase("msg.0cc9a3f9b7485486");
-            return;
+            return false;
         }
         if *text != value {
             self.remember(text);
             *text = value;
             self.last = Some(text.clone());
-            self.selection.start = self.selection.start.min(text.len());
-            self.selection.end = self.selection.end.min(text.len());
-            while !text.is_char_boundary(self.selection.start) {
-                self.selection.start -= 1;
-            }
-            while !text.is_char_boundary(self.selection.end) {
-                self.selection.end -= 1;
-            }
+            self.text_revision = self.text_revision.wrapping_add(1);
+            self.selection.start = floor_char_boundary(text, self.selection.start);
+            self.selection.end = floor_char_boundary(text, self.selection.end);
             self.pending_selection = Some(self.selection.clone());
         }
+        true
     }
     fn history(&mut self, text: &mut String, redo: bool) {
         if redo {
@@ -225,6 +261,8 @@ impl TextTools {
             self.redo.push(std::mem::replace(text, previous));
         }
         self.last = Some(text.clone());
+        self.text_revision = self.text_revision.wrapping_add(1);
+        self.selection = 0..0;
         self.pending_selection = Some(0..0);
     }
     fn expression(&self) -> Result<regex::Regex, regex::Error> {
@@ -238,22 +276,59 @@ impl TextTools {
             .size_limit(2 * 1024 * 1024)
             .build()
     }
-    fn matches(&self, text: &str) -> Vec<Range<usize>> {
-        if self.find.is_empty() {
-            return vec![];
+    fn ensure_search_cache(&mut self, text: &str) {
+        self.sync_text_revision(text);
+        let hit = self.search_cache.as_ref().is_some_and(|cache| {
+            cache.text_revision == self.text_revision
+                && cache.find == self.find
+                && cache.case_sensitive == self.case_sensitive
+                && cache.whole_word == self.whole_word
+                && cache.regex == self.regex
+        });
+        if hit {
+            return;
         }
-        if self.regex {
-            self.expression()
-                .map(|re| {
+        
+        let (matches, regex_error) = if self.find.is_empty() {
+            (Vec::new(), None)
+        } else if self.regex {
+            match self.expression() {
+                Ok(re) => (
                     re.find_iter(text)
                         .take(MATCH_LIMIT)
                         .map(|m| m.range())
-                        .collect()
-                })
-                .unwrap_or_default()
+                        .collect(),
+                    None,
+                ),
+                Err(error) => (Vec::new(), Some(error.to_string())),
+            }
         } else {
-            find_ranges(text, &self.find, self.case_sensitive, self.whole_word)
-        }
+            (
+                find_ranges(text, &self.find, self.case_sensitive, self.whole_word),
+                None,
+            )
+        };
+        self.search_cache = Some(SearchCache {
+            text_revision: self.text_revision,
+            find: self.find.clone(),
+            case_sensitive: self.case_sensitive,
+            whole_word: self.whole_word,
+            regex: self.regex,
+            matches,
+            regex_error,
+        });
+    }
+    fn matches(&mut self, text: &str) -> &[Range<usize>] {
+        self.ensure_search_cache(text);
+        self.search_cache
+            .as_ref()
+            .map_or(&[], |cache| cache.matches.as_slice())
+    }
+    fn regex_error(&mut self, text: &str) -> Option<&str> {
+        self.ensure_search_cache(text);
+        self.search_cache
+            .as_ref()
+            .and_then(|cache| cache.regex_error.as_deref())
     }
     fn replace_matches(&self, text: &str, all: bool) -> Result<(String, usize), ToolStatus> {
         if self.find.is_empty() {
@@ -277,7 +352,9 @@ impl TextTools {
                 },
             )
         } else {
-            let matches = self.matches(text).into_iter().map(|range| (range, ()));
+            let matches = find_ranges(text, &self.find, self.case_sensitive, self.whole_word)
+                .into_iter()
+                .map(|range| (range, ()));
             self.build_replacement(text, all, matches, "msg.a2c46e6aeb5a874c", |(), out| {
                 out.push_str(&self.replacement);
             })
@@ -332,22 +409,29 @@ impl TextTools {
     }
 
     fn navigate(&mut self, text: &str, backwards: bool) {
-        let matches = self.matches(text);
+        self.ensure_search_cache(text);
+        let matches = self
+            .search_cache
+            .as_ref()
+            .map_or(&[][..], |cache| cache.matches.as_slice());
         let found = if backwards {
             matches
                 .iter()
                 .rev()
                 .find(|r| r.start < self.selection.start)
+                .cloned()
         } else {
             matches
                 .iter()
                 .find(|r| r.start >= self.selection.end && **r != self.selection)
+                .cloned()
         };
+        let count = matches.len();
         if let Some(found) = found {
             self.pending_selection = Some(found.clone());
-            self.selection = found.clone();
+            self.selection = found;
         }
-        self.status = ToolStatus::Matches(matches.len());
+        self.status = ToolStatus::Matches(count);
     }
 }
 
@@ -402,19 +486,24 @@ fn byte_at(text: &str, index: usize) -> usize {
         .map(|(i, _)| i)
         .unwrap_or(text.len())
 }
+fn floor_char_boundary(text: &str, index: usize) -> usize {
+    let mut end = index.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
 fn char_at(text: &str, index: usize) -> usize {
-    text[..index.min(text.len())].chars().count()
+    text[..floor_char_boundary(text, index)].chars().count()
 }
 fn selected_lines(text: &str, selection: &Range<usize>) -> Range<usize> {
-    let start = text[..selection.start.min(text.len())]
-        .rfind('\n')
-        .map_or(0, |i| i + 1);
-    let edge = if selection.end > selection.start
-        && text[..selection.end.min(text.len())].ends_with('\n')
-    {
-        selection.end - 1
+    let sel_start = floor_char_boundary(text, selection.start);
+    let sel_end = floor_char_boundary(text, selection.end);
+    let start = text[..sel_start].rfind('\n').map_or(0, |i| i + 1);
+    let edge = if sel_end > sel_start && text[..sel_end].ends_with('\n') {
+        sel_end - 1
     } else {
-        selection.end.min(text.len())
+        sel_end
     };
     let end = text[edge..].find('\n').map_or(text.len(), |i| edge + i + 1);
     start..end
@@ -612,7 +701,11 @@ fn ensure_selection_contrast(
     selection: &Range<usize>,
     selection_bg: egui::Color32,
 ) {
-    if selection.is_empty() {
+    if selection.start >= selection.end
+        || selection.end > job.text.len()
+        || !job.text.is_char_boundary(selection.start)
+        || !job.text.is_char_boundary(selection.end)
+    {
         return;
     }
     let mut sections = Vec::with_capacity(job.sections.len() + 2);
@@ -783,10 +876,11 @@ pub(super) fn show_text_with_actions(
                 tools.formatting = None;
                 match result {
                     Ok(value) if unchanged => {
-                        tools.change(text, value);
-                        tools.selection = 0..0;
-                        tools.pending_selection = Some(0..0);
-                        tools.status = ToolStatus::Phrase("msg.24da9a489014c1f8");
+                        if tools.change(text, value) {
+                            tools.selection = 0..0;
+                            tools.pending_selection = Some(0..0);
+                            tools.status = ToolStatus::Phrase("msg.24da9a489014c1f8");
+                        }
                     }
                     Ok(_) => tools.status = ToolStatus::Phrase("msg.c840af59d1e5084b"),
                     Err(error) => tools.status = ToolStatus::Format(error),
@@ -801,9 +895,7 @@ pub(super) fn show_text_with_actions(
                 .request_repaint_after(std::time::Duration::from_millis(50)),
         }
     }
-    if tools.last.is_none() {
-        tools.last = Some(text.clone());
-    }
+    tools.sync_text_revision(text);
     tools.selection.start = tools.selection.start.min(text.len());
     tools.selection.end = tools.selection.end.min(text.len());
     if !text.is_char_boundary(tools.selection.start) || !text.is_char_boundary(tools.selection.end)
@@ -893,12 +985,19 @@ pub(super) fn show_text_with_actions(
             tools.navigate(text, false);
         }
     }
-    if (tools.search_open || find_or_goto_focused)
+    let find_or_goto_escaped = ui.memory(|m| {
+        m.focused().is_none()
+            && (m.had_focus_last_frame(id.with("find"))
+                || m.had_focus_last_frame(id.with("replacement"))
+                || m.had_focus_last_frame(id.with("goto")))
+    });
+    if (tools.search_open || find_or_goto_focused || find_or_goto_escaped)
         && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
     {
         tools.close_search();
         ui.memory_mut(|m| m.request_focus(id));
     }
+    let mut goto_focus_requested = false;
     if enabled && focused {
         if ui.input_mut(|i| {
             i.consume_key(
@@ -915,6 +1014,7 @@ pub(super) fn show_text_with_actions(
         }
         if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::G)) {
             ui.memory_mut(|m| m.request_focus(id.with("goto")));
+            goto_focus_requested = true;
         }
     }
     let compact = ui.available_height() < 420.;
@@ -1080,11 +1180,30 @@ pub(super) fn show_text_with_actions(
                     .clicked()
                         || shortcut(ui, key.0, key.1)
                     {
+                        let line_index = if action == 6 {
+                            Some(
+                                text[..floor_char_boundary(text, tools.selection.start)]
+                                    .bytes()
+                                    .filter(|&b| b == b'\n')
+                                    .count(),
+                            )
+                        } else {
+                            None
+                        };
                         let range = selected_lines(text, &tools.selection);
                         let result = edit_action(text, &tools.selection, action);
                         tools.change(text, result);
-                        tools.pending_selection =
-                            Some(range.start.min(text.len())..range.start.min(text.len()));
+                        let target = if let Some(line_index) = line_index {
+                            text.split_inclusive('\n')
+                                .take(line_index)
+                                .map(str::len)
+                                .sum::<usize>()
+                                .min(text.len())
+                        } else {
+                            floor_char_boundary(text, range.start)
+                        };
+                        tools.selection = target..target;
+                        tools.pending_selection = Some(target..target);
                     }
                 }
                 let format = format_for_path(path);
@@ -1297,7 +1416,7 @@ pub(super) fn show_text_with_actions(
     let language = tools.language.clone().unwrap_or(path_ext);
     let colors = crate::theme::active_colors(ui.ctx());
     let wrap = tools.wrap;
-    if let Some(receiver) = &tools.parsing {
+    if let Some((in_source, in_syntax, in_palette, cancel, receiver)) = &tools.parsing {
         match receiver.try_recv() {
             Ok(result) => {
                 tools.parsing = None;
@@ -1306,9 +1425,15 @@ pub(super) fn show_text_with_actions(
             Err(mpsc::TryRecvError::Disconnected) => {
                 tools.parsing = None;
             }
-            Err(mpsc::TryRecvError::Empty) => ui
-                .ctx()
-                .request_repaint_after(std::time::Duration::from_millis(50)),
+            Err(mpsc::TryRecvError::Empty) => {
+                if in_source != text || in_syntax != &language || in_palette != &colors {
+                    cancel.0.store(true, Ordering::Relaxed);
+                    tools.parsing = None;
+                } else {
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(50));
+                }
+            }
         }
     }
     let current = tools
@@ -1321,17 +1446,28 @@ pub(super) fn show_text_with_actions(
         let source = text.clone();
         let syntax = language.clone();
         let palette = colors.clone();
+        let thread_source = source.clone();
+        let thread_syntax = syntax.clone();
+        let thread_palette = palette.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let thread_cancel = Arc::clone(&cancel);
         let (send, receive) = mpsc::channel();
         if std::thread::Builder::new()
             .name("editor-syntax".into())
             .spawn(move || {
-                let job =
-                    crate::editor_syntax::layout_colors(&palette, &source, &syntax, f32::INFINITY);
-                let _ = send.send((source, syntax, palette, job));
+                if let Some(job) = crate::editor_syntax::layout_colors_cancellable(
+                    &thread_palette,
+                    &thread_source,
+                    &thread_syntax,
+                    f32::INFINITY,
+                    &thread_cancel,
+                ) {
+                    let _ = send.send((thread_source, thread_syntax, thread_palette, job));
+                }
             })
             .is_ok()
         {
-            tools.parsing = Some(receive);
+            tools.parsing = Some((source, syntax, palette, CancelOnDrop(cancel), receive));
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(50));
         }
@@ -1355,11 +1491,15 @@ pub(super) fn show_text_with_actions(
         section.format.font_id.size = font_size;
     }
     if tools.search_open && !tools.find.is_empty() {
-        let matches = tools.matches(text);
+        tools.ensure_search_cache(text);
+        let matches = tools
+            .search_cache
+            .as_ref()
+            .map_or(&[][..], |cache| cache.matches.as_slice());
         let active = (!tools.selection.is_empty()).then_some(&tools.selection);
         mark_matches(
             &mut cached,
-            &matches,
+            matches,
             crate::theme::rgb(colors.selection).gamma_multiply(0.45),
             active,
             crate::theme::rgb(colors.selection),
@@ -1413,7 +1553,13 @@ pub(super) fn show_text_with_actions(
                             let selection_for_contrast = tools.selection.clone();
                             let mut layouter = |ui: &egui::Ui, value: &str, width: f32| {
                                 let mut job = if value == before {
-                                    cached.clone()
+                                    let mut job = cached.clone();
+                                    ensure_selection_contrast(
+                                        &mut job,
+                                        &selection_for_contrast,
+                                        ui.visuals().selection.bg_fill,
+                                    );
+                                    job
                                 } else {
                                     retarget_layout(
                                         &cached,
@@ -1422,11 +1568,6 @@ pub(super) fn show_text_with_actions(
                                         font_size,
                                     )
                                 };
-                                ensure_selection_contrast(
-                                    &mut job,
-                                    &selection_for_contrast,
-                                    ui.visuals().selection.bg_fill,
-                                );
                                 job.wrap.max_width = if wrap { width } else { f32::INFINITY };
                                 ui.fonts(|fonts| fonts.layout_job(job))
                             };
@@ -1692,17 +1833,26 @@ pub(super) fn show_text_with_actions(
                             if find_input.changed() {
                                 tools.reset_replace_progress();
                                 if !tools.find.is_empty() {
-                                    let matches = tools.matches(text);
-                                    if !matches.contains(&tools.selection) {
-                                        if let Some(found) = matches
-                                            .iter()
-                                            .find(|r| r.start >= tools.selection.start)
-                                            .or_else(|| matches.first())
-                                        {
-                                            tools.pending_selection = Some(found.clone());
-                                            tools.selection = found.clone();
-                                            bubble_mutated = true;
+                                    tools.ensure_search_cache(text);
+                                    let found = {
+                                        let matches = tools
+                                            .search_cache
+                                            .as_ref()
+                                            .map_or(&[][..], |cache| cache.matches.as_slice());
+                                        if !matches.contains(&tools.selection) {
+                                            matches
+                                                .iter()
+                                                .find(|r| r.start >= tools.selection.start)
+                                                .or_else(|| matches.first())
+                                                .cloned()
+                                        } else {
+                                            None
                                         }
+                                    };
+                                    if let Some(found) = found {
+                                        tools.pending_selection = Some(found.clone());
+                                        tools.selection = found;
+                                        bubble_mutated = true;
                                     }
                                 }
                                 bubble_keep_find_focus = true;
@@ -1740,9 +1890,14 @@ pub(super) fn show_text_with_actions(
                                 }
                             }
                             
-                            let current_matches = tools.matches(text);
-                            let (above_count, below_count) =
-                                tools.directional_counts(&current_matches);
+                            tools.ensure_search_cache(text);
+                            let (above_count, below_count) = {
+                                let current_matches = tools
+                                    .search_cache
+                                    .as_ref()
+                                    .map_or(&[][..], |cache| cache.matches.as_slice());
+                                tools.directional_counts(current_matches)
+                            };
                             let paint_dir_badge = |ui: &egui::Ui, rect: egui::Rect, n: usize| {
                                 if n == 0 {
                                     return;
@@ -1850,7 +2005,7 @@ pub(super) fn show_text_with_actions(
                             
                         });
                         if tools.regex && !tools.find.is_empty() {
-                            if let Err(error) = tools.expression() {
+                            if let Some(error) = tools.regex_error(text) {
                                 crate::ui_widgets::error_notification(
                                     ui,
                                     crate::tr_format!("msg.b5f0a9af7256cab6", error = error),
@@ -1873,7 +2028,8 @@ pub(super) fn show_text_with_actions(
                                     );
                                 },
                             );
-                            let replacement_input = ui.add(
+                            let replacement_input = ui.add_enabled(
+                                enabled,
                                 egui::TextEdit::singleline(&mut tools.replacement)
                                     .id(id.with("replacement"))
                                     .desired_width(replacement_width),
@@ -1883,14 +2039,15 @@ pub(super) fn show_text_with_actions(
                             let has_query = !tools.find.is_empty();
                             if ui
                                 .add_enabled(
-                                    has_query,
+                                    enabled && has_query,
                                     egui::Button::new(crate::i18n::text("msg.c20163fda1931290")),
                                 )
                                 .clicked()
+                                && enabled
                             {
-                                let before_matches = tools.matches(text);
-                                if tools.replace_total == 0 && !before_matches.is_empty() {
-                                    tools.replace_total = before_matches.len();
+                                let before_count = tools.matches(text).len();
+                                if tools.replace_total == 0 && before_count > 0 {
+                                    tools.replace_total = before_count;
                                     tools.replace_done = 0;
                                 }
                                 match tools.replace_matches(text, false) {
@@ -1902,7 +2059,8 @@ pub(super) fn show_text_with_actions(
                                                 .max(tools.selection.start as isize)
                                                 as usize;
                                             tools.change(text, value);
-                                            tools.selection.end = new_end.min(text.len());
+                                            tools.selection.end =
+                                                floor_char_boundary(text, new_end);
                                             tools.replace_done =
                                                 tools.replace_done.saturating_add(count);
                                             if tools.replace_done > tools.replace_total {
@@ -1915,24 +2073,26 @@ pub(super) fn show_text_with_actions(
                                     Err(error) => tools.status = error,
                                 }
                             }
-                            let replace_all_key = ui.memory(|m| {
-                                m.has_focus(id.with("find"))
-                                    || m.has_focus(id.with("replacement"))
-                            }) && ui.input_mut(|i| {
-                                i.consume_key(
-                                    egui::Modifiers::COMMAND | egui::Modifiers::ALT,
-                                    egui::Key::Enter,
-                                )
-                            });
+                            let replace_all_key = enabled
+                                && ui.memory(|m| {
+                                    m.has_focus(id.with("find"))
+                                        || m.has_focus(id.with("replacement"))
+                                })
+                                && ui.input_mut(|i| {
+                                    i.consume_key(
+                                        egui::Modifiers::COMMAND | egui::Modifiers::ALT,
+                                        egui::Key::Enter,
+                                    )
+                                });
                             let replace_all = ui
                                 .add_enabled(
-                                    has_query,
+                                    enabled && has_query,
                                     egui::Button::new(crate::i18n::text("msg.d3cf3aa773a3a05f")),
                                 )
                                 .on_hover_text(crate::i18n::text("msg.16bd54238967b080"));
                             
                             
-                            if has_query && (replace_all.clicked() || replace_all_key) {
+                            if enabled && has_query && (replace_all.clicked() || replace_all_key) {
                                 match tools.replace_matches(text, true) {
                                     Ok((value, count)) => {
                                         tools.change(text, value);
@@ -2002,9 +2162,18 @@ pub(super) fn show_text_with_actions(
             ui.ctx().request_repaint();
         }
     }
+    let find_or_goto_focused_after = ui.memory(|m| {
+        m.has_focus(id.with("find"))
+            || m.has_focus(id.with("replacement"))
+            || m.has_focus(id.with("goto"))
+    });
     let suppress_escape_id = egui::Id::new(("suppress-escape-close", ui.ctx().viewport_id()));
-    ui.ctx()
-        .data_mut(|d| d.insert_temp(suppress_escape_id, tools.search_open));
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(
+            suppress_escape_id,
+            tools.search_open || find_or_goto_focused_after || goto_focus_requested,
+        )
+    });
     let output = editor_scroll.inner;
     if refocus_editor {
         output.response.request_focus();
@@ -2012,6 +2181,7 @@ pub(super) fn show_text_with_actions(
     if output.response.changed() {
         tools.remember(&before);
         tools.last = Some(text.clone());
+        tools.text_revision = tools.text_revision.wrapping_add(1);
     }
     if let Some(cursor) = output.cursor_range {
         let range = cursor.as_ccursor_range();

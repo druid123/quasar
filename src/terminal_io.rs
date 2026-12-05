@@ -30,6 +30,7 @@ pub enum Event {
     Data(Vec<u8>),
     ConnectLog(String),
     SshInfo(Box<crate::ssh_session_info::Info>),
+    ShellNonce(String),
     Status(String),
     StatusPhrase(&'static str),
     StatusExit(u32),

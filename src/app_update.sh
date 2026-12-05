@@ -5,6 +5,8 @@ umask 077
 unset QUASAR_UPDATE_FAILED QUASAR_UPDATE_RECOVERY QUASAR_UPDATE_CANCELLED
 old=$1
 new=$2
+candidate_sha256=${3:-}
+recovery_sha256=${4:-}
 exe=/usr/bin/quasar-terminal
 stage=$PWD
 keep=0
@@ -43,8 +45,14 @@ valid() {
         [ -x "$exe" ] && /usr/bin/rpm -V quasar-terminal
 }
 
+verify_sha256() {
+    [ -n "$2" ] || return 1
+    actual=$(/usr/bin/sha256sum -- "$1" 2>/dev/null | /usr/bin/awk '{print $1}')
+    [ "$actual" = "$2" ]
+}
+
 dnf() {
-    /usr/bin/pkexec /usr/bin/dnf5 --disable-repo='*' --assumeyes "$@" 9>&-
+    /usr/bin/pkexec /usr/bin/dnf5 --disable-repo='*' --setopt=localpkg_gpgcheck=true --assumeyes "$@" 9>&-
 }
 
 if [ -z "${XDG_RUNTIME_DIR:-}" ]; then
@@ -60,6 +68,10 @@ if [ "$(installed)" != "quasar-terminal 0 $old x86_64" ]; then
     exit 1
 fi
 
+if ! verify_sha256 "$stage/candidate.rpm" "$candidate_sha256"; then
+    relaunch_after_failure
+    exit 1
+fi
 dnf upgrade "$stage/candidate.rpm"
 dnf_rc=$?
 if [ "$dnf_rc" -eq 0 ] && valid "$new"; then
@@ -76,11 +88,14 @@ if [ "$dnf_rc" -eq 126 ] && valid "$old"; then
 fi
 
 if ! valid "$old"; then
-    current=$(installed)
-    case "$current" in
-        "quasar-terminal 0 $old x86_64") dnf reinstall "$stage/recovery.rpm" ;;
-        "quasar-terminal 0 $new x86_64"|"") dnf install "$stage/recovery.rpm" ;;
-    esac
+    if verify_sha256 "$stage/recovery.rpm" "$recovery_sha256"; then
+        current=$(installed)
+        case "$current" in
+            "quasar-terminal 0 $old x86_64") dnf reinstall "$stage/recovery.rpm" ;;
+            "quasar-terminal 0 $new x86_64") dnf downgrade "$stage/recovery.rpm" ;;
+            "") dnf install "$stage/recovery.rpm" ;;
+        esac
+    fi
     if ! valid "$old"; then
         keep=1
     fi

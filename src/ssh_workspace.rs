@@ -9,7 +9,8 @@ pub(super) struct Port {
     stop: Arc<AtomicBool>,
     pending: VecDeque<(Zeroizing<Vec<u8>>, usize)>,
     pending_output: Option<TerminalEvent>,
-    resize: Option<(u16, u16)>,
+    in_flight_resize: Option<(u16, u16)>,
+    pending_resize: Option<(u16, u16)>,
     resize_enabled: bool,
     interactive_shell: bool,
     resume: Option<ShellResume>,
@@ -19,6 +20,12 @@ pub(super) struct Port {
 enum ShellResume {
     Resize,
     Write,
+}
+
+enum ResizeStep {
+    Sent,
+    WouldBlock,
+    Failed(anyhow::Error),
 }
 
 fn write_closed_the_channel(written: usize, remote_eof: bool) -> bool {
@@ -118,7 +125,8 @@ impl Port {
                 stop,
                 pending: VecDeque::new(),
                 pending_output: None,
-                resize: None,
+                in_flight_resize: None,
+                pending_resize: None,
                 resize_enabled: true,
                 interactive_shell: false,
                 resume: None,
@@ -134,6 +142,43 @@ impl Port {
     pub(super) fn error(&self, message: String) {
         let _ = self.output.try_send(TerminalEvent::Error(message));
     }
+    fn drain_controls(&mut self) {
+        for control in self.controls.try_iter() {
+            if let Control::Resize(rows, cols) = control {
+                self.pending_resize = Some((rows, cols));
+            }
+        }
+        if !self.resize_enabled {
+            self.pending_resize = None;
+            if self.resume != Some(ShellResume::Resize) {
+                self.in_flight_resize = None;
+            }
+        }
+    }
+
+    fn flush_resize(&mut self, mut request: impl FnMut(u32, u32) -> ResizeStep) -> Result<bool> {
+        if self.resume == Some(ShellResume::Write) {
+            return Ok(true);
+        }
+        if self.in_flight_resize.is_none() {
+            self.in_flight_resize = self.pending_resize.take();
+        }
+        while let Some((rows, cols)) = self.in_flight_resize {
+            match request(u32::from(cols), u32::from(rows)) {
+                ResizeStep::Sent => {
+                    self.in_flight_resize = self.pending_resize.take();
+                    self.resume = None;
+                }
+                ResizeStep::WouldBlock => {
+                    self.resume = Some(ShellResume::Resize);
+                    return Ok(false);
+                }
+                ResizeStep::Failed(error) => return Err(error),
+            }
+        }
+        Ok(true)
+    }
+
     fn pump(&mut self, session: &ssh2::Session, channel: &mut ssh2::Channel) -> Result<PumpState> {
         if self.stop.load(Ordering::Relaxed) {
             return Ok(PumpState::Ended);
@@ -155,14 +200,7 @@ impl Port {
                 Err(TrySendError::Disconnected(_)) => return Ok(PumpState::Ended),
             }
         }
-        for control in self.controls.try_iter() {
-            if let Control::Resize(rows, cols) = control {
-                self.resize = Some((rows, cols));
-            }
-        }
-        if !self.resize_enabled {
-            self.resize = None;
-        }
+        self.drain_controls();
         if self.pending.len() < 8 {
             if let Ok(bytes) = self.input.try_recv() {
                 if !bytes.is_empty() {
@@ -170,20 +208,16 @@ impl Port {
                 }
             }
         }
-        if self.resume != Some(ShellResume::Write) {
-            if let Some((rows, cols)) = self.resize {
-                match channel.request_pty_size(u32::from(cols), u32::from(rows), None, None) {
-                    Ok(()) => {
-                        self.resize = None;
-                        self.resume = None;
-                    }
-                    Err(error) if error.code() == ssh2::ErrorCode::Session(-37) => {
-                        self.resume = Some(ShellResume::Resize);
-                        return Ok(PumpState::Idle);
-                    }
-                    Err(error) => return Err(error.into()),
+        if !self.flush_resize(|cols, rows| {
+            match channel.request_pty_size(cols, rows, None, None) {
+                Ok(()) => ResizeStep::Sent,
+                Err(error) if error.code() == ssh2::ErrorCode::Session(-37) => {
+                    ResizeStep::WouldBlock
                 }
+                Err(error) => ResizeStep::Failed(error.into()),
             }
+        })? {
+            return Ok(PumpState::Idle);
         }
         if self.resume != Some(ShellResume::Resize) {
             let step = if let Some((bytes, offset)) = self.pending.front_mut() {
@@ -336,12 +370,16 @@ impl Worker<'_> {
             let banner = transport.session.banner().map(str::to_owned);
             let term = self.profile.options.term.clone();
             let resize_enabled = terminal.resize_enabled;
+            let nonce = crate::terminal_directory::generate_session_nonce();
+            let _ = terminal
+                .output
+                .send(TerminalEvent::ShellNonce(nonce.clone()));
             let _mode = start_interactive_shell(
                 &mut channel,
                 self.profile.options.plain_shell,
                 banner.as_deref(),
                 |ch| {
-                    ch.exec(&crate::terminal_directory::shell_command())
+                    ch.exec(&crate::terminal_directory::shell_command_with_nonce(&nonce))
                         .map_err(Into::into)
                 },
                 |ch, reopen| {

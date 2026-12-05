@@ -403,6 +403,58 @@ mod windows {
         fn GlobalUnlock(handle: *mut c_void) -> i32;
         fn GlobalFree(handle: *mut c_void) -> *mut c_void;
     }
+    static RETAINED_DRAG_DIRS: std::sync::Mutex<Option<std::collections::VecDeque<tempfile::TempDir>>> =
+        std::sync::Mutex::new(None);
+    fn retain_temp(temp: tempfile::TempDir) {
+        if let Ok(mut guard) = RETAINED_DRAG_DIRS.lock() {
+            let queue = guard.get_or_insert_with(std::collections::VecDeque::new);
+            queue.push_back(temp);
+            while queue.len() > 32 {
+                queue.pop_front();
+            }
+        }
+    }
+    unsafe fn retain_if_dropped(data: *mut Data, effect: u32) {
+        if effect != 0 {
+            if let Some(temp) = (*data)
+                .prepared
+                .as_mut()
+                .and_then(|prepared| prepared.temporary.take())
+            {
+                retain_temp(temp);
+            }
+        }
+    }
+    fn recv_pumping_messages(
+        receiver: &mpsc::Receiver<PreparedFiles>,
+        timeout: std::time::Duration,
+    ) -> std::result::Result<PreparedFiles, mpsc::RecvTimeoutError> {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+        };
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            unsafe {
+                let mut message: MSG = std::mem::zeroed();
+                while PeekMessageW(&mut message, ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(mpsc::RecvTimeoutError::Timeout);
+            }
+            let slice = remaining.min(std::time::Duration::from_millis(15));
+            match receiver.recv_timeout(slice) {
+                Ok(prepared) => return Ok(prepared),
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(mpsc::RecvTimeoutError::Disconnected);
+                }
+            }
+        }
+    }
     fn same(a: &GUID, b: &GUID) -> bool {
         a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
     }
@@ -475,7 +527,7 @@ mod windows {
             let Some(receiver) = (*this).receiver.take() else {
                 return 0x80004005u32 as i32;
             };
-            match receiver.recv_timeout(std::time::Duration::from_secs(1800)) {
+            match recv_pumping_messages(&receiver, std::time::Duration::from_secs(1800)) {
                 Ok(prepared) => (*this).prepared = Some(prepared),
                 Err(_) => return 0x80004005u32 as i32,
             }
@@ -587,6 +639,7 @@ mod windows {
             1,
             &mut effect,
         );
+        retain_if_dropped(data, effect);
         release(data);
         OleUninitialize();
         if status < 0 {

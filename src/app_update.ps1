@@ -42,7 +42,12 @@ function Assert-ReleasePath([string]$path) {
 }
 
 function Read-Manifest {
-    $manifest = Get-Content -LiteralPath (Join-Path $payload 'manifest.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+    $manifestPath = Join-Path $payload 'manifest.json'
+    Assert-PlainPath $manifestPath
+    if ((Get-Item -LiteralPath $manifestPath).Length -gt 8MB) {
+        throw 'Release manifest is too large'
+    }
+    $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
     if ($manifest.schema_version -ne 2 -or $manifest.application -cne 'QUASAR' -or
         $manifest.version -cne $plan.version -or $manifest.archive -cne "QUASAR-$($plan.version)-win64.zip") {
         throw 'Release manifest does not match the selected release'
@@ -91,17 +96,42 @@ function Expand-Release {
         if ($archive.Entries.Count -gt 20000) { throw 'Too many ZIP entries' }
         Set-PackageExecutable @($archive.Entries | ForEach-Object FullName)
         $total = [long]0
+        $buffer = [byte[]]::new(65536)
         foreach ($entry in $archive.Entries) {
             $path = $entry.FullName
             Assert-ReleasePath $path
             if (-not $seen.Add($path)) { throw "Duplicate ZIP entry: $path" }
-            $total += $entry.Length
-            if ($total -gt 2GB -or ($path -ceq 'manifest.json' -and $entry.Length -gt 8MB)) {
+            if ($entry.Length -lt 0 -or ($total + $entry.Length) -gt 2GB -or
+                ($path -ceq 'manifest.json' -and $entry.Length -gt 8MB)) {
                 throw 'Unpacked release exceeds its size limit'
             }
             $destination = Join-Path $payload $path
             [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($destination))
-            [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $destination, $false)
+            $inStream = $entry.Open()
+            try {
+                $outStream = [IO.FileStream]::new(
+                    $destination,
+                    [IO.FileMode]::CreateNew,
+                    [IO.FileAccess]::Write,
+                    [IO.FileShare]::None
+                )
+                try {
+                    $entryBytes = [long]0
+                    while (($read = $inStream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                        $entryBytes += $read
+                        $total += $read
+                        if ($total -gt 2GB -or
+                            ($path -ceq 'manifest.json' -and $entryBytes -gt 8MB) -or
+                            $entryBytes -gt $entry.Length) {
+                            throw 'Unpacked release exceeds its size limit'
+                        }
+                        $outStream.Write($buffer, 0, $read)
+                    }
+                    if ($entryBytes -ne $entry.Length) {
+                        throw "ZIP entry size mismatch: $path"
+                    }
+                } finally { $outStream.Dispose() }
+            } finally { $inStream.Dispose() }
         }
     } finally { $archive.Dispose() }
     $manifest = Read-Manifest
@@ -200,8 +230,32 @@ try {
         throw 'Installation version changed while preparing update'
     }
     $installedPaths = Read-InstalledPaths
+    $manifestPath = Join-Path $payload 'manifest.json'
+    Assert-PlainPath $manifestPath
+    if (-not $plan.PSObject.Properties['manifest_sha256'] -or [string]::IsNullOrWhiteSpace($plan.manifest_sha256)) {
+        throw 'Missing prepared manifest digest in plan'
+    }
+    if ((Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256).Hash -ine $plan.manifest_sha256) {
+        throw 'Prepared manifest integrity check failed'
+    }
     $manifest = Read-Manifest
     Set-PackageExecutable @($manifest.files | ForEach-Object path)
+    $expectedHashes = @{}
+    $expectedHashes['manifest.json'] = [string]$plan.manifest_sha256
+    foreach ($entry in $manifest.files) {
+        Assert-ReleasePath $entry.path
+        $payloadFile = Join-Path $payload $entry.path
+        Assert-PlainPath $payloadFile
+        $item = Get-Item -LiteralPath $payloadFile
+        if ($item.Length -ne $entry.bytes -or
+            (Get-FileHash -LiteralPath $payloadFile -Algorithm SHA256).Hash -ine $entry.sha256) {
+            throw "Prepared payload integrity check failed: $($entry.path)"
+        }
+        if ($entry.path -ceq $newExe -and $entry.sha256 -ine $manifest.source_exe_sha256) {
+            throw 'Executable digest differs from the manifest'
+        }
+        $expectedHashes[$entry.path] = [string]$entry.sha256
+    }
     $transaction = Join-Path $install ('.batat-update-' + [guid]::NewGuid().ToString('N'))
     [void][IO.Directory]::CreateDirectory($transaction)
     $recovery = Join-Path $transaction 'recovery'
@@ -226,7 +280,12 @@ try {
         [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($destination))
         $incoming = Join-Path $transaction 'incoming'
         $backup = Join-Path $transaction ("backup-" + $changes.Count)
-        [IO.File]::Copy((Join-Path $payload $path), $incoming)
+        $payloadSource = Join-Path $payload $path
+        Assert-PlainPath $payloadSource
+        [IO.File]::Copy($payloadSource, $incoming)
+        if ((Get-FileHash -LiteralPath $incoming -Algorithm SHA256).Hash -ine $expectedHashes[$path]) {
+            throw "Incoming file integrity check failed: $path"
+        }
         $existed = [IO.File]::Exists($destination)
         if ($existed) {
             [IO.File]::Copy($destination, $backup)

@@ -193,6 +193,9 @@ impl Manager {
     
     
     
+    
+    
+    
     pub fn reset(&mut self) {
         self.picker_generation = self.picker_generation.wrapping_add(1);
         self.picker = None;
@@ -201,6 +204,7 @@ impl Manager {
         }
         self.file_owner = None;
         self.authority.set_enabled(false);
+        self.authority.revoke();
         self.download_pending = None;
         self.download_accepted = false;
         self.visible = false;

@@ -1,14 +1,27 @@
 use anyhow::{bail, Context, Result};
-use chrono::{Datelike, Local, Timelike};
+use chrono::{Datelike, Local, NaiveDateTime, Offset, TimeZone, Timelike};
 use eframe::egui;
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     fs::{self, File, OpenOptions},
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
 
 const FILE_NAME: &str = "crontab.json";
+const MAX_CATCHUP_MINUTES: i64 = 180;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct JobKey {
+    minute: u64,
+    hour: u64,
+    day: u64,
+    month: u64,
+    weekday: u64,
+    day_wildcard: bool,
+    weekday_wildcard: bool,
+    command: String,
+}
 
 struct Job {
     line: usize,
@@ -23,7 +36,20 @@ struct Job {
 }
 
 impl Job {
-    fn matches(&self, now: &chrono::DateTime<Local>) -> bool {
+    fn key(&self) -> JobKey {
+        JobKey {
+            minute: self.minute,
+            hour: self.hour,
+            day: self.day,
+            month: self.month,
+            weekday: self.weekday,
+            day_wildcard: self.day_wildcard,
+            weekday_wildcard: self.weekday_wildcard,
+            command: self.command.clone(),
+        }
+    }
+
+    fn matches_naive(&self, now: NaiveDateTime) -> bool {
         let contains = |mask, value| mask & (1u64 << value) != 0u64;
         let day = contains(self.day, now.day());
         let weekday = contains(self.weekday, now.weekday().num_days_from_sunday());
@@ -37,22 +63,50 @@ impl Job {
             && contains(self.month, now.month())
             && date
     }
+
+    
+}
+
+fn truncate_minute(dt: NaiveDateTime) -> NaiveDateTime {
+    dt.with_second(0)
+        .and_then(|dt| dt.with_nanosecond(0))
+        .unwrap_or(dt)
 }
 
 struct Running {
     line: usize,
+    key: JobKey,
     child: Child,
     #[cfg(windows)]
     _process_tree: Option<crate::process_tree::ProcessTree>,
 }
 
+impl Running {
+    fn terminate(&mut self) {
+        #[cfg(windows)]
+        {
+            self._process_tree.take();
+        }
+        #[cfg(unix)]
+        {
+            let pid = self.child.id();
+            if pid > 0 {
+                unsafe {
+                    libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+                }
+            }
+        }
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
 impl Drop for Manager {
     fn drop(&mut self) {
         for mut job in self.running.drain(..) {
-            if !matches!(job.child.try_wait(), Ok(Some(_))) {
-                let _ = job.child.kill();
-                let _ = job.child.wait();
-            }
+            job.terminate();
         }
     }
 }
@@ -65,7 +119,9 @@ pub struct Manager {
     enabled: Option<File>,
     running: Vec<Running>,
     history: VecDeque<String>,
-    last_minute: i64,
+    last_local: NaiveDateTime,
+    #[allow(dead_code)]
+    last_offset_secs: i32,
     next_poll: Instant,
     error: String,
     load_failed: bool,
@@ -85,6 +141,7 @@ impl Default for Manager {
                 true,
             ),
         };
+        let now = Local::now();
         Self {
             visible: false,
             draft: saved.clone(),
@@ -93,7 +150,8 @@ impl Default for Manager {
             enabled: None,
             running: Vec::new(),
             history: VecDeque::new(),
-            last_minute: Local::now().timestamp().div_euclid(60),
+            last_local: truncate_minute(now.naive_local()),
+            last_offset_secs: now.offset().fix().local_minus_utc(),
             next_poll: Instant::now(),
             error,
             load_failed,
@@ -149,12 +207,63 @@ impl Manager {
         })();
         match result {
             Ok(lock) => {
+                let now = Local::now();
                 self.enabled = Some(lock);
-                self.last_minute = Local::now().timestamp().div_euclid(60);
+                self.last_local = truncate_minute(now.naive_local());
+                self.last_offset_secs = now.offset().fix().local_minus_utc();
                 self.error.clear();
             }
             Err(error) => self.error = format!("{error:#}"),
         }
+    }
+
+    fn collect_due_jobs<Tz: TimeZone>(
+        &mut self,
+        now: &chrono::DateTime<Tz>,
+    ) -> Vec<(usize, JobKey, String)> {
+        let now_local = truncate_minute(now.naive_local());
+        let now_offset = now.offset().fix().local_minus_utc();
+        let delta_mins = now_local
+            .signed_duration_since(self.last_local)
+            .num_minutes();
+        if delta_mins == 0 {
+            self.last_offset_secs = now_offset;
+            return Vec::new();
+        }
+        if delta_mins < 0 {
+            self.last_offset_secs = now_offset;
+            if delta_mins < -MAX_CATCHUP_MINUTES {
+                self.last_local = now_local;
+            }
+            return Vec::new();
+        }
+        let prev_local = self.last_local;
+        self.last_local = now_local;
+        self.last_offset_secs = now_offset;
+        let minutes: Vec<NaiveDateTime> = if delta_mins <= MAX_CATCHUP_MINUTES {
+            (1..=delta_mins)
+                .filter_map(|m| prev_local.checked_add_signed(chrono::Duration::minutes(m)))
+                .collect()
+        } else {
+            vec![now_local]
+        };
+        let mut seen = HashSet::new();
+        let mut due = Vec::new();
+        for minute in minutes {
+            for job in &self.jobs {
+                if job.matches_naive(minute) {
+                    let key = job.key();
+                    if seen.insert(key.clone()) {
+                        due.push((job.line, key, job.command.clone()));
+                    }
+                }
+            }
+        }
+        due
+    }
+
+    fn is_job_running(&self, key: &JobKey) -> bool {
+        self.running.iter().any(|job| &job.key == key)
     }
 
     fn record(&mut self, message: String) {
@@ -184,7 +293,8 @@ impl Manager {
                 }
                 Ok(None) => index += 1,
                 Err(error) => {
-                    let job = self.running.swap_remove(index);
+                    let mut job = self.running.swap_remove(index);
+                    job.terminate();
                     self.record(crate::tr_format!(
                         "msg.961570f41b4f2606",
                         job.line,
@@ -193,34 +303,27 @@ impl Manager {
                 }
             }
         }
-        let now = Local::now();
-        let minute = now.timestamp().div_euclid(60);
-        if self.enabled.is_none() || minute <= self.last_minute {
+        if self.enabled.is_none() {
             return;
         }
-        self.last_minute = minute;
-        let due: Vec<_> = self
-            .jobs
-            .iter()
-            .filter(|job| job.matches(&now))
-            .map(|job| (job.line, job.command.clone()))
-            .collect();
-        for (line, command) in due {
-            if self.running.len() == 8 || self.running.iter().any(|job| job.line == line) {
+        let now = Local::now();
+        let due = self.collect_due_jobs(&now);
+        for (line, key, command) in due {
+            if self.running.len() == 8 || self.is_job_running(&key) {
                 self.record(crate::tr_format!("msg.469bd236d42700b7", line = line));
                 continue;
             }
-            match spawn(&command) {
-                Ok(child) => {
-                    #[cfg(windows)]
-                    let _process_tree =
-                        crate::process_tree::ProcessTree::attach_pid(child.id()).ok();
+            match spawn_with_tree(&command) {
+                Ok((child, process_tree)) => {
                     self.running.push(Running {
                         line,
+                        key,
                         child,
                         #[cfg(windows)]
-                        _process_tree,
+                        _process_tree: process_tree,
                     });
+                    #[cfg(not(windows))]
+                    let _ = process_tree;
                     self.record(crate::tr_format!("msg.0a9db34f13cec4ef", line = line));
                 }
                 Err(error) => self.record(crate::tr_format!(
@@ -361,8 +464,8 @@ fn parse_line(mut rest: &str, line: usize) -> Result<Job> {
         day: field(day, 1, 31)?,
         month: field(month, 1, 12)?,
         weekday: weekday_mask,
-        day_wildcard: day.starts_with('*'),
-        weekday_wildcard: weekday.starts_with('*'),
+        day_wildcard: day == "*",
+        weekday_wildcard: weekday == "*",
         command: rest.into(),
     })
 }
@@ -415,6 +518,8 @@ fn field(text: &str, minimum: u8, maximum: u8) -> Result<u64> {
         }
         Ok(number)
     };
+    let is_weekday = (minimum, maximum) == (0, 7);
+    let effective_max = if is_weekday { 6 } else { maximum };
     let mut mask = 0u64;
     for item in text.split(',') {
         let (range, step) = match item.split_once('/') {
@@ -429,12 +534,24 @@ fn field(text: &str, minimum: u8, maximum: u8) -> Result<u64> {
             bail!(crate::i18n::text("msg.29773881824f0ca4"));
         }
         let (start, end) = if range == "*" {
-            (minimum, maximum)
+            (minimum, effective_max)
         } else if let Some((start, end)) = range.split_once('-') {
-            (number(start)?, number(end)?)
+            let start = number(start)?;
+            let mut end = number(end)?;
+            if is_weekday && end == 0 && start > 0 {
+                end = 7;
+            }
+            (start, end)
         } else {
-            let value = number(range)?;
-            (value, if item.contains('/') { maximum } else { value })
+            let mut value = number(range)?;
+            if item.contains('/') {
+                if is_weekday && value == 7 {
+                    value = 0;
+                }
+                (value, effective_max)
+            } else {
+                (value, value)
+            }
         };
         if start > end {
             bail!(crate::tr_format!("msg.79428cac0094a052", range = range));
@@ -464,30 +581,40 @@ fn powershell_path() -> std::path::PathBuf {
     std::path::PathBuf::from(root).join("System32\\WindowsPowerShell\\v1.0\\powershell.exe")
 }
 
-fn spawn(source: &str) -> std::io::Result<Child> {
-    #[cfg(windows)]
-    let mut command = {
-        use std::os::windows::process::CommandExt;
-        let mut command = Command::new(powershell_path());
-        command
-            .args(["-NoProfile", "-NonInteractive", "-Command", source])
-            .creation_flags(0x0800_0000);
-        command
-    };
-    #[cfg(not(windows))]
-    let mut command = {
-        let mut command = Command::new("/bin/sh");
-        command.args(["-c", source]);
-        command
-    };
+#[cfg(windows)]
+fn spawn_with_tree(
+    source: &str,
+) -> Result<(Child, Option<crate::process_tree::ProcessTree>)> {
+    let mut command = Command::new(powershell_path());
+    command
+        .args(["-NoProfile", "-NonInteractive", "-Command", source])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     if let Some(base) = directories::BaseDirs::new() {
         command.current_dir(base.home_dir());
     }
+    let (child, tree) = crate::process_tree::ProcessTree::spawn_with_flags(&mut command, 0x0800_0000)?;
+    Ok((child, Some(tree)))
+}
+
+#[cfg(not(windows))]
+fn spawn_with_tree(source: &str) -> Result<(Child, ())> {
+    let mut command = Command::new("/bin/sh");
     command
+        .args(["-c", source])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    if let Some(base) = directories::BaseDirs::new() {
+        command.current_dir(base.home_dir());
+    }
+    Ok((command.spawn()?, ()))
 }
 
 

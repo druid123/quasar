@@ -270,14 +270,7 @@ impl Server {
                     match listener.accept() {
                         Ok((stream, peer)) => {
                             if thread_shared.is_rate_limited(peer.ip()) {
-                                let _ = stream.set_nodelay(true);
-                                let _ = stream.set_nonblocking(false);
-                                let _ = stream.set_write_timeout(Some(PRE_AUTH_TIMEOUT));
-                                let _ = thread::Builder::new()
-                                    .name("vnc-refuse".into())
-                                    .spawn(move || {
-                                        refuse(stream, crate::i18n::text("msg.75b6798891709b03"));
-                                    });
+                                let _ = stream.shutdown(Shutdown::Both);
                                 continue;
                             }
                             let reserved = {
@@ -297,14 +290,7 @@ impl Server {
                                 }
                             };
                             if !reserved {
-                                let _ = stream.set_nodelay(true);
-                                let _ = stream.set_nonblocking(false);
-                                let _ = stream.set_write_timeout(Some(PRE_AUTH_TIMEOUT));
-                                let _ = thread::Builder::new()
-                                    .name("vnc-refuse".into())
-                                    .spawn(move || {
-                                        refuse(stream, crate::i18n::text("msg.af9cdc56de0e2141"));
-                                    });
+                                refuse_inline(stream, crate::i18n::text("msg.af9cdc56de0e2141"));
                                 continue;
                             }
                             let _ = stream.set_nodelay(true);
@@ -330,10 +316,11 @@ impl Server {
                             }
                             let password = password.clone();
                             let shared = thread_shared.clone();
+                            let client_deadline = deadline;
                             if thread::Builder::new()
                                 .name("vnc-client".into())
                                 .spawn(move || {
-                                    serve(stream, peer, password, view_only, shared);
+                                    serve(stream, peer, password, view_only, client_deadline, shared);
                                 })
                                 .is_err()
                             {
@@ -361,6 +348,11 @@ impl Server {
                     }
                 }
                 thread_shared.stop.store(true, Ordering::Relaxed);
+                if let Ok(streams) = thread_shared.streams.lock() {
+                    for stream in streams.iter() {
+                        let _ = stream.shutdown(Shutdown::Both);
+                    }
+                }
             })
             .context(crate::server_text::Text("msg.22afe1d442ecac5f"))?;
         Ok(Self {
@@ -421,11 +413,19 @@ impl Drop for Server {
     }
 }
 
-fn refuse(mut stream: TcpStream, reason: &str) {
-    let _ = stream.write_all(VERSION_3_8);
-    let _ = stream.write_all(&[0u8]);
-    let _ = stream.write_all(&(reason.len() as u32).to_be_bytes());
-    let _ = stream.write_all(reason.as_bytes());
+const MAX_FRAMEBUFFER_PIXELS: usize = 16 * 1024 * 1024;
+const SESSION_POLL_TIMEOUT: Duration = Duration::from_millis(500);
+
+fn refuse_inline(mut stream: TcpStream, reason: &str) {
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(50)));
+    let mut packet = Vec::with_capacity(VERSION_3_8.len() + 1 + 4 + reason.len());
+    packet.extend_from_slice(VERSION_3_8);
+    packet.push(0u8);
+    packet.extend_from_slice(&(reason.len() as u32).to_be_bytes());
+    packet.extend_from_slice(reason.as_bytes());
+    let _ = stream.write_all(&packet);
     let _ = stream.shutdown(Shutdown::Both);
 }
 
@@ -459,13 +459,14 @@ fn serve(
     peer: SocketAddr,
     password: Arc<Zeroizing<String>>,
     view_only: bool,
+    deadline: Option<Instant>,
     shared: Arc<Shared>,
 ) {
     let _guard = ClientSlotGuard {
         peer,
         shared: shared.clone(),
     };
-    let result = session(&mut stream, peer, &password, view_only, &shared);
+    let result = session(&mut stream, peer, &password, view_only, deadline, &shared);
     if let Err(error) = result {
         let _ = error;
     }
@@ -477,37 +478,41 @@ fn session(
     peer: SocketAddr,
     password: &str,
     view_only: bool,
+    deadline: Option<Instant>,
     shared: &Shared,
 ) -> Result<()> {
+    let expired = || {
+        shared.stop.load(Ordering::Relaxed)
+            || deadline.is_some_and(|limit| Instant::now() >= limit)
+    };
+    if expired() {
+        return Ok(());
+    }
     stream.write_all(VERSION_3_8)?;
     let mut version = [0u8; 12];
     stream
         .read_exact(&mut version)
         .context(crate::i18n::text("msg.65b47c0845af1d25"))?;
     let minor = client_version(&version)?;
-    let mut desktop = match platform::Desktop::open() {
-        Ok(desktop) => desktop,
-        Err(error) => {
-            refuse_version(
-                stream,
-                minor,
-                &crate::tr_format!("msg.2970e966ba86dcdf", error = error),
-            );
-            return Ok(());
-        }
-    };
     if negotiate_security(stream, peer, password, minor, shared)?.is_none() {
+        return Ok(());
+    }
+    if expired() {
         return Ok(());
     }
     let mut client_init = [0u8; 1];
     stream.read_exact(&mut client_init)?;
-    let _ = stream.set_read_timeout(None);
+    if expired() {
+        return Ok(());
+    }
+    let mut desktop = platform::Desktop::open()?;
+    let _ = stream.set_read_timeout(Some(SESSION_POLL_TIMEOUT));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
     let (width, height) = desktop.size();
     if width == 0 || height == 0 {
         bail!(crate::i18n::text("msg.9e30b74ad35eda28"));
     }
-    if usize::from(width) * usize::from(height) > 16 * 1024 * 1024 {
+    if usize::from(width) * usize::from(height) > MAX_FRAMEBUFFER_PIXELS {
         bail!(crate::i18n::text("msg.5017e72483b472a1"));
     }
     let format = PixelFormat::server_default();
@@ -530,13 +535,26 @@ fn session(
         needs_full: false,
     };
     loop {
-        if shared.stop.load(Ordering::Relaxed) {
+        if expired() {
             return Ok(());
         }
         let kind = match read_byte(stream) {
             Ok(kind) => kind,
+            Err(error)
+                if error.downcast_ref::<std::io::Error>().is_some_and(|io_err| {
+                    matches!(
+                        io_err.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    )
+                }) =>
+            {
+                continue;
+            }
             Err(_) => return Ok(()),
         };
+        if expired() {
+            return Ok(());
+        }
         match kind {
             0 => {
                 let mut header = [0u8; 3];
@@ -558,6 +576,9 @@ fn session(
             3 => {
                 let mut request = [0u8; 9];
                 stream.read_exact(&mut request)?;
+                if expired() {
+                    return Ok(());
+                }
                 let incremental = request[0] != 0;
                 let rect = Rect {
                     x: u16::from_be_bytes([request[1], request[2]]),
@@ -570,6 +591,9 @@ fn session(
             4 => {
                 let mut event = [0u8; 7];
                 stream.read_exact(&mut event)?;
+                if expired() {
+                    return Ok(());
+                }
                 if !view_only {
                     desktop.key(
                         u32::from_be_bytes([event[3], event[4], event[5], event[6]]),
@@ -580,6 +604,9 @@ fn session(
             5 => {
                 let mut event = [0u8; 5];
                 stream.read_exact(&mut event)?;
+                if expired() {
+                    return Ok(());
+                }
                 if !view_only {
                     desktop.pointer(
                         u16::from_be_bytes([event[1], event[2]]),
@@ -815,16 +842,6 @@ fn client_version(version: &[u8; 12]) -> Result<u8> {
         (Some(3), Some(7)) => 7,
         _ => 3,
     })
-}
-
-fn refuse_version(stream: &mut TcpStream, minor: u8, reason: &str) {
-    if minor >= 7 {
-        let _ = stream.write_all(&[0u8]);
-    } else {
-        let _ = stream.write_all(&0u32.to_be_bytes());
-    }
-    let _ = stream.write_all(&(reason.len() as u32).to_be_bytes());
-    let _ = stream.write_all(reason.as_bytes());
 }
 
 fn negotiate_security(
@@ -1326,6 +1343,9 @@ mod platform {
                 bail!(crate::i18n::text("msg.f185f952a72a103a"));
             }
             let (width, height) = (width as u16, height as u16);
+            if usize::from(width) * usize::from(height) > super::MAX_FRAMEBUFFER_PIXELS {
+                bail!(crate::i18n::text("msg.5017e72483b472a1"));
+            }
             Ok(Self {
                 width,
                 height,
@@ -1348,6 +1368,9 @@ mod platform {
                 bail!(crate::i18n::text("msg.9e30b74ad35eda28"));
             }
             let (width, height) = (width as u16, height as u16);
+            if usize::from(width) * usize::from(height) > super::MAX_FRAMEBUFFER_PIXELS {
+                bail!(crate::i18n::text("msg.5017e72483b472a1"));
+            }
             if (width, height) != (self.width, self.height) {
                 self.width = width;
                 self.height = height;
@@ -1656,6 +1679,7 @@ mod platform {
             c_ulong,
             c_int,
         ) -> XImage,
+        destroy_image: Option<unsafe extern "C" fn(XImage) -> c_int>,
         free: unsafe extern "C" fn(*mut c_void) -> c_int,
         keysym_to_keycode: unsafe extern "C" fn(Display, c_ulong) -> u8,
         flush: unsafe extern "C" fn(Display) -> c_int,
@@ -1666,11 +1690,28 @@ mod platform {
 
     static XLIB: OnceLock<Option<Xlib>> = OnceLock::new();
 
+    unsafe extern "C" fn ignore_x11_error(_display: Display, _event: *mut c_void) -> c_int {
+        0
+    }
+
     impl Xlib {
         fn load() -> Option<Self> {
             unsafe {
                 let x11 = dlopen(b"libX11.so.6\0")?;
                 let xtst = dlopen(b"libXtst.so.6\0")?;
+                if let Some(init_threads) =
+                    symbol::<unsafe extern "C" fn() -> c_int>(x11, b"XInitThreads\0")
+                {
+                    init_threads();
+                }
+                if let Some(set_error_handler) = symbol::<
+                    unsafe extern "C" fn(
+                        Option<unsafe extern "C" fn(Display, *mut c_void) -> c_int>,
+                    ) -> *mut c_void,
+                >(x11, b"XSetErrorHandler\0")
+                {
+                    set_error_handler(Some(ignore_x11_error));
+                }
                 Some(Self {
                     open_display: symbol(x11, b"XOpenDisplay\0")?,
                     close_display: symbol(x11, b"XCloseDisplay\0")?,
@@ -1679,6 +1720,7 @@ mod platform {
                     display_width: symbol(x11, b"XDisplayWidth\0")?,
                     display_height: symbol(x11, b"XDisplayHeight\0")?,
                     get_image: symbol(x11, b"XGetImage\0")?,
+                    destroy_image: symbol(x11, b"XDestroyImage\0"),
                     free: symbol(x11, b"XFree\0")?,
                     keysym_to_keycode: symbol(x11, b"XKeysymToKeycode\0")?,
                     flush: symbol(x11, b"XFlush\0")?,
@@ -1686,6 +1728,18 @@ mod platform {
                     fake_button: symbol(xtst, b"XTestFakeButtonEvent\0")?,
                     fake_motion: symbol(xtst, b"XTestFakeMotionEvent\0")?,
                 })
+            }
+        }
+
+        unsafe fn release_image(&self, image: XImage) {
+            if let Some(destroy) = self.destroy_image {
+                destroy(image);
+            } else {
+                let prefix = &*(image as *const XImagePrefix);
+                if !prefix.data.is_null() {
+                    (self.free)(prefix.data.cast::<c_void>());
+                }
+                (self.free)(image);
             }
         }
     }
@@ -1721,6 +1775,7 @@ mod platform {
         width: u16,
         height: u16,
         pixels: Vec<u8>,
+        pressed_keys: Vec<u8>,
         buttons: u8,
     }
 
@@ -1740,9 +1795,19 @@ mod platform {
                 let screen = (xlib.default_screen)(display);
                 let width = (xlib.display_width)(display, screen);
                 let height = (xlib.display_height)(display, screen);
-                if width <= 0 || height <= 0 {
+                if width <= 0
+                    || height <= 0
+                    || width > i32::from(u16::MAX)
+                    || height > i32::from(u16::MAX)
+                {
                     (xlib.close_display)(display);
                     bail!(crate::i18n::text("msg.3b837913689b2ca7"));
+                }
+                if (width as usize).saturating_mul(height as usize)
+                    > super::MAX_FRAMEBUFFER_PIXELS
+                {
+                    (xlib.close_display)(display);
+                    bail!(crate::i18n::text("msg.5017e72483b472a1"));
                 }
                 Ok(Self {
                     display,
@@ -1751,6 +1816,7 @@ mod platform {
                     width: width as u16,
                     height: height as u16,
                     pixels: vec![0u8; width as usize * height as usize * 4],
+                    pressed_keys: Vec::new(),
                     buttons: 0,
                 })
             }
@@ -1768,8 +1834,17 @@ mod platform {
             unsafe {
                 let width = (xlib.display_width)(self.display, self.screen);
                 let height = (xlib.display_height)(self.display, self.screen);
-                if width <= 0 || height <= 0 {
+                if width <= 0
+                    || height <= 0
+                    || width > i32::from(u16::MAX)
+                    || height > i32::from(u16::MAX)
+                {
                     bail!(crate::i18n::text("msg.3b837913689b2ca7"));
+                }
+                if (width as usize).saturating_mul(height as usize)
+                    > super::MAX_FRAMEBUFFER_PIXELS
+                {
+                    bail!(crate::i18n::text("msg.5017e72483b472a1"));
                 }
                 if (width as u16, height as u16) != (self.width, self.height) {
                     self.width = width as u16;
@@ -1791,20 +1866,27 @@ mod platform {
                     bail!(crate::i18n::text("msg.ffbd012f799090f0"));
                 }
                 let prefix = &*(image as *const XImagePrefix);
-                if prefix.bits_per_pixel != 32 || prefix.data.is_null() {
-                    (xlib.free)(prefix.data.cast::<c_void>());
-                    (xlib.free)(image);
-                    bail!(crate::i18n::text("msg.b4dde668de570d1d"));
-                }
+                let (stride, total_bytes) = match super::validate_ximage_layout(
+                    prefix.width,
+                    prefix.height,
+                    prefix.bits_per_pixel,
+                    prefix.bytes_per_line,
+                    !prefix.data.is_null(),
+                    prefix.red_mask as u64,
+                    prefix.green_mask as u64,
+                    prefix.blue_mask as u64,
+                    width,
+                    height,
+                ) {
+                    Ok(layout) => layout,
+                    Err(error) => {
+                        xlib.release_image(image);
+                        return Err(error);
+                    }
+                };
                 let (red_mask, green_mask, blue_mask) =
                     (prefix.red_mask, prefix.green_mask, prefix.blue_mask);
-                if red_mask == 0 || green_mask == 0 || blue_mask == 0 {
-                    (xlib.free)(prefix.data.cast::<c_void>());
-                    (xlib.free)(image);
-                    bail!(crate::i18n::text("msg.a6c83653845db1a8"));
-                }
-                let stride = prefix.bytes_per_line as usize;
-                let data = std::slice::from_raw_parts(prefix.data, stride * height as usize);
+                let data = std::slice::from_raw_parts(prefix.data, total_bytes);
                 for y in 0..height as usize {
                     for x in 0..width as usize {
                         let offset = y * stride + x * 4;
@@ -1829,8 +1911,7 @@ mod platform {
                         self.pixels[target + 3] = 255;
                     }
                 }
-                (xlib.free)(prefix.data.cast::<c_void>());
-                (xlib.free)(image);
+                xlib.release_image(image);
             }
             Ok(())
         }
@@ -1839,6 +1920,13 @@ mod platform {
             let keycode = unsafe { (self.xlib.keysym_to_keycode)(self.display, keysym as c_ulong) };
             if keycode == 0 {
                 return;
+            }
+            if down {
+                if !self.pressed_keys.contains(&keycode) {
+                    self.pressed_keys.push(keycode);
+                }
+            } else {
+                self.pressed_keys.retain(|&code| code != keycode);
             }
             unsafe {
                 (self.xlib.fake_key)(self.display, c_uint::from(keycode), c_int::from(down), 0);
@@ -1872,6 +1960,9 @@ mod platform {
 
         pub fn release_all(&mut self) {
             unsafe {
+                for keycode in self.pressed_keys.drain(..) {
+                    (self.xlib.fake_key)(self.display, c_uint::from(keycode), 0, 0);
+                }
                 for (bit, number) in [(1u8, 1u32), (2, 2), (4, 3)] {
                     if self.buttons & bit != 0 {
                         (self.xlib.fake_button)(self.display, number, 0, 0);
@@ -1926,6 +2017,46 @@ mod platform {
         pub fn pointer(&mut self, _: u16, _: u16, _: u8) {}
         pub fn release_all(&mut self) {}
     }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn validate_ximage_layout(
+    img_width: i32,
+    img_height: i32,
+    bits_per_pixel: i32,
+    bytes_per_line: i32,
+    data_non_null: bool,
+    red_mask: u64,
+    green_mask: u64,
+    blue_mask: u64,
+    expected_width: i32,
+    expected_height: i32,
+) -> Result<(usize, usize)> {
+    if bits_per_pixel != 32 || !data_non_null {
+        bail!(crate::i18n::text("msg.b4dde668de570d1d"));
+    }
+    if red_mask == 0 || green_mask == 0 || blue_mask == 0 {
+        bail!(crate::i18n::text("msg.a6c83653845db1a8"));
+    }
+    if expected_width <= 0
+        || expected_height <= 0
+        || img_width < expected_width
+        || img_height < expected_height
+        || bytes_per_line <= 0
+    {
+        bail!(crate::i18n::text("msg.b4dde668de570d1d"));
+    }
+    let min_stride = (expected_width as usize)
+        .checked_mul(4)
+        .ok_or_else(|| anyhow::anyhow!(crate::i18n::text("msg.b4dde668de570d1d")))?;
+    let stride = bytes_per_line as usize;
+    if stride < min_stride {
+        bail!(crate::i18n::text("msg.b4dde668de570d1d"));
+    }
+    let total_bytes = stride
+        .checked_mul(expected_height as usize)
+        .ok_or_else(|| anyhow::anyhow!(crate::i18n::text("msg.b4dde668de570d1d")))?;
+    Ok((stride, total_bytes))
 }
 
 

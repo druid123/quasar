@@ -1,6 +1,6 @@
 use anyhow::{bail, ensure, Context, Result};
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 use std::{
     io::{self, Read, Write},
     net::{IpAddr, Ipv4Addr, TcpStream, ToSocketAddrs},
@@ -334,22 +334,20 @@ impl Route {
         let executable = executable
             .to_str()
             .context(ProxyFailure::Phrase("msg.cc53cf0e3942ef40"))?;
+        let executable = crate::network_proxy::quote_proxy_command_arg(executable)?;
+        let encoded = Zeroizing::new(serde_json::to_vec(self)?);
         ensure!(
-            !executable.chars().any(char::is_control),
-            ProxyFailure::Phrase("msg.f239f2d6bf1b30d1")
-        );
-        let executable = executable.replace('%', "%%");
-        #[cfg(windows)]
-        let executable = format!("\"{executable}\"");
-        #[cfg(not(windows))]
-        let executable = format!("'{}'", executable.replace('\'', "'\\''"));
-        let token = URL_SAFE_NO_PAD.encode(serde_json::to_vec(self)?);
-        ensure!(
-            token.len() <= 8192,
+            encoded.len() <= 64 * 1024,
             ProxyFailure::Phrase("msg.a0052d785f95f248")
         );
+        let payload_path =
+            crate::network_proxy::write_one_time_secret_file("qzartec-ssh-proxy", &encoded)?;
+        let payload_path = payload_path
+            .to_str()
+            .context(ProxyFailure::Phrase("msg.cc53cf0e3942ef40"))?;
+        let quoted_path = crate::network_proxy::quote_proxy_command_arg(payload_path)?;
         Ok(format!(
-            "ProxyCommand={executable} --ssh-proxy-stdio {token}"
+            "ProxyCommand={executable} --ssh-proxy-stdio {quoted_path}"
         ))
     }
 
@@ -395,15 +393,24 @@ impl Route {
     }
 }
 
+fn read_stdio_route(token: &str) -> Result<Route> {
+    ensure!(
+        !token.is_empty() && token.len() <= 8192,
+        ProxyFailure::Phrase("msg.a0df636d620a08c0")
+    );
+    let raw = crate::network_proxy::read_and_delete_one_time_secret_file(
+        std::path::Path::new(token),
+        64 * 1024,
+    )?;
+    let route: Route = serde_json::from_slice(&raw)?;
+    route.validate()?;
+    Ok(route)
+}
+
 pub fn run_stdio(token: &str) -> Result<()> {
     use std::net::Shutdown;
 
-    ensure!(
-        token.len() <= 8192,
-        ProxyFailure::Phrase("msg.a0df636d620a08c0")
-    );
-    let mut route: Route = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(token)?)?;
-    route.validate()?;
+    let mut route = read_stdio_route(token)?;
     crate::network_proxy::own_stdio_process_tree()?;
     if let Some(hop) = route.hops.pop() {
         return route.forward_hop(hop);

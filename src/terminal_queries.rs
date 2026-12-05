@@ -35,18 +35,9 @@ enum Query {
     ClearHistory,
 }
 
-#[derive(Clone, Copy, Default)]
-struct Grid {
-    origin: bool,
-    top: u16,
-}
-
 #[derive(Default)]
 struct State {
     pending: Option<Query>,
-    alternate: bool,
-    grids: [Grid; 2],
-    rows: u16,
     respond_enquiry: bool,
     respond: bool,
     normalize: bool,
@@ -75,12 +66,6 @@ impl vt100::Callbacks for ScreenEvents {
 }
 
 pub type TerminalParser = vt100::Parser<ScreenEvents>;
-
-impl State {
-    fn grid(&mut self) -> &mut Grid {
-        &mut self.grids[self.alternate as usize]
-    }
-}
 
 impl vte::Perform for State {
     fn execute(&mut self, byte: u8) {
@@ -133,44 +118,9 @@ impl vte::Perform for State {
                 }
                 self.pending = Some(Query::RewriteModes);
             }
-            for param in params.iter() {
-                if blocked(param) {
-                    continue;
-                }
-                match param {
-                    [6] => self.grid().origin = set,
-                    [47] | [1047] => self.alternate = set,
-                    [1049] => {
-                        if set {
-                            self.grids[1] = Grid::default();
-                        }
-                        self.alternate = set;
-                    }
-                    _ => {}
-                }
-            }
             return;
         }
         if ignore {
-            return;
-        }
-        if action == 'r' && intermediates.is_empty() {
-            let mut values = params.iter();
-            let top = values
-                .next()
-                .and_then(|part| part.first())
-                .copied()
-                .unwrap_or(1)
-                .max(1);
-            let bottom = values
-                .next()
-                .and_then(|part| part.first())
-                .copied()
-                .filter(|&value| value != 0)
-                .unwrap_or(self.rows);
-            if top <= bottom && bottom <= self.rows {
-                self.grid().top = top - 1;
-            }
             return;
         }
         if !self.respond {
@@ -196,13 +146,6 @@ impl vte::Perform for State {
         };
     }
 
-    fn esc_dispatch(&mut self, intermediates: &[u8], ignore: bool, byte: u8) {
-        if !ignore && intermediates.is_empty() && byte == b'c' {
-            self.alternate = false;
-            self.grids = [Grid::default(); 2];
-        }
-    }
-
     fn terminated(&self) -> bool {
         self.pending.is_some()
     }
@@ -222,7 +165,6 @@ impl Queries {
             self.window = Instant::now();
             self.replies = 0;
         }
-        self.state.rows = size.0;
         self.state.respond_enquiry = !answerback.is_empty();
         self.state.normalize = newlines.cr_before_lf || newlines.lf_after_cr;
         self.state.block_alternate = compatibility.block_alternate;
@@ -287,9 +229,8 @@ impl Queries {
                 Query::Newline(_) | Query::RewriteModes | Query::ClearHistory => unreachable!(),
                 Query::Cursor(private) => {
                     let (row, column) = screen.screen().cursor_position();
-                    let grid = self.state.grids[screen.screen().alternate_screen() as usize];
-                    let row = if grid.origin {
-                        row.saturating_sub(grid.top)
+                    let row = if screen.screen().origin_mode() {
+                        row.saturating_sub(screen.screen().scroll_top())
                     } else {
                         row
                     } + 1;

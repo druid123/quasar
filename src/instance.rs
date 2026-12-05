@@ -13,6 +13,7 @@ use std::{
 const MAX_COMMAND: usize = 64 * 1024;
 const VALID_FOR: Duration = Duration::from_secs(10);
 const PEER_POLL_INTERVAL: Duration = Duration::from_millis(1500);
+const PEER_ACTIVITY_FILE: &str = "peer-activity.stamp";
 
 pub enum Launch {
     Owner(Mailbox),
@@ -241,11 +242,117 @@ impl Drop for Mailbox {
 }
 
 pub struct PeerSync {
+    instance_dir: PathBuf,
+    my_pid: u32,
     peer_lock_path: PathBuf,
     peer_lock: Option<File>,
     stop: Arc<(Mutex<bool>, Condvar)>,
     events: mpsc::Receiver<PeerEvent>,
     thread: Option<thread::JoinHandle<()>>,
+}
+
+struct PeerSyncState {
+    stamps: HashMap<String, (u64, SystemTime)>,
+    had_peer: bool,
+}
+
+impl PeerSyncState {
+    fn new(profile_dir: &Path) -> Self {
+        Self {
+            stamps: scan_watched_stamps(profile_dir),
+            had_peer: false,
+        }
+    }
+
+    fn step(
+        &mut self,
+        profile_dir: &Path,
+        has_peer: bool,
+        peer_activity_changed: bool,
+    ) -> Vec<PeerEvent> {
+        if has_peer || self.had_peer || peer_activity_changed {
+            let emitted = diff_watched_stamps(profile_dir, &mut self.stamps);
+            self.had_peer = has_peer;
+            emitted
+        } else {
+            // Single-instance mode: keep baseline stamps fresh so launching a
+            // second window later does not trigger a storm of self-reloads.
+            self.stamps = scan_watched_stamps(profile_dir);
+            Vec::new()
+        }
+    }
+}
+
+fn write_peer_activity(instance_dir: &Path, my_pid: u32) {
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let token = format!("{my_pid}:{nanos}");
+    let _ = fs::write(instance_dir.join(PEER_ACTIVITY_FILE), token);
+}
+
+fn check_peer_activity(
+    instance_dir: &Path,
+    my_pid: u32,
+    last_seen: &mut Option<String>,
+) -> bool {
+    let Ok(token) = fs::read_to_string(instance_dir.join(PEER_ACTIVITY_FILE)) else {
+        return false;
+    };
+    if last_seen.as_deref() == Some(token.as_str()) {
+        return false;
+    }
+    let from_self = token
+        .split_once(':')
+        .and_then(|(pid, _)| pid.parse::<u32>().ok())
+        == Some(my_pid);
+    *last_seen = Some(token);
+    !from_self
+}
+
+fn acquire_peer_lock(instance_dir: &Path, my_pid: u32) -> Result<(PathBuf, File)> {
+    let peer_lock_path = instance_dir.join(format!("peer-{my_pid}.lock"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let temp_path = instance_dir.join(format!(".peer-{my_pid}.tmp"));
+        let _ = fs::remove_file(&temp_path);
+        let peer_lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)?;
+        if let Err(error) = fs2::FileExt::try_lock_exclusive(&peer_lock) {
+            drop(peer_lock);
+            let _ = fs::remove_file(&temp_path);
+            return Err(error.into());
+        }
+        if let Err(error) = fs::rename(&temp_path, &peer_lock_path) {
+            let _ = fs2::FileExt::unlock(&peer_lock);
+            drop(peer_lock);
+            let _ = fs::remove_file(&temp_path);
+            return Err(error.into());
+        }
+        let fd_meta = peer_lock.metadata()?;
+        let path_meta = fs::symlink_metadata(&peer_lock_path)?;
+        ensure!(
+            fd_meta.dev() == path_meta.dev() && fd_meta.ino() == path_meta.ino(),
+            "peer lock inode mismatch after publish"
+        );
+        Ok((peer_lock_path, peer_lock))
+    }
+    #[cfg(not(unix))]
+    {
+        let peer_lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&peer_lock_path)?;
+        fs2::FileExt::try_lock_exclusive(&peer_lock)?;
+        Ok((peer_lock_path, peer_lock))
+    }
 }
 
 impl PeerSync {
@@ -256,22 +363,21 @@ impl PeerSync {
             .canonicalize()
             .unwrap_or(raw_profile_dir);
         let my_pid = std::process::id();
-        let peer_lock_path = instance_dir.join(format!("peer-{my_pid}.lock"));
-        let peer_lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&peer_lock_path)?;
-        fs2::FileExt::try_lock_exclusive(&peer_lock)?;
+        let (peer_lock_path, peer_lock) = acquire_peer_lock(&instance_dir, my_pid)?;
+        write_peer_activity(&instance_dir, my_pid);
 
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
         let worker_stop = Arc::clone(&stop);
+        let worker_instance_dir = instance_dir.clone();
         let (events_tx, events) = mpsc::channel();
         let thread = thread::Builder::new()
             .name("quasar-peer-sync".into())
             .spawn(move || {
-                let mut stamps = scan_watched_stamps(&profile_dir);
+                let mut sync_state = PeerSyncState::new(&profile_dir);
+                let mut last_activity = fs::read_to_string(
+                    worker_instance_dir.join(PEER_ACTIVITY_FILE),
+                )
+                .ok();
                 let (lock, cvar) = &*worker_stop;
                 let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
                 while !*stopped {
@@ -284,15 +390,20 @@ impl PeerSync {
                     }
                     drop(stopped);
 
-                    if has_peer_process_in_os() && has_live_same_profile_peer(&instance_dir, my_pid)
-                    {
-                        let emitted = diff_watched_stamps(&profile_dir, &mut stamps);
-                        if !emitted.is_empty() {
-                            for event in emitted {
-                                let _ = events_tx.send(event);
-                            }
-                            ctx.request_repaint();
+                    let has_peer = has_peer_process_in_os()
+                        && has_live_same_profile_peer(&worker_instance_dir, my_pid);
+                    let peer_activity_changed = check_peer_activity(
+                        &worker_instance_dir,
+                        my_pid,
+                        &mut last_activity,
+                    );
+                    let emitted =
+                        sync_state.step(&profile_dir, has_peer, peer_activity_changed);
+                    if !emitted.is_empty() {
+                        for event in emitted {
+                            let _ = events_tx.send(event);
                         }
+                        ctx.request_repaint();
                     }
 
                     stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -300,6 +411,8 @@ impl PeerSync {
             })?;
 
         Ok(Self {
+            instance_dir,
+            my_pid,
             peer_lock_path,
             peer_lock: Some(peer_lock),
             stop,
@@ -335,6 +448,7 @@ impl Drop for PeerSync {
             drop(lock_file);
         }
         let _ = fs::remove_file(&self.peer_lock_path);
+        write_peer_activity(&self.instance_dir, self.my_pid);
     }
 }
 
@@ -379,6 +493,15 @@ fn is_lock_contended(error: &io::Error) -> bool {
         || error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
 }
 
+#[cfg(unix)]
+fn pid_is_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    rc == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
 fn has_live_same_profile_peer(instance_dir: &Path, my_pid: u32) -> bool {
     let Ok(entries) = fs::read_dir(instance_dir) else {
         return false;
@@ -391,15 +514,36 @@ fn has_live_same_profile_peer(instance_dir: &Path, my_pid: u32) -> bool {
         if !name.starts_with("peer-") || !name.ends_with(".lock") || name == own_name {
             continue;
         }
+        let peer_pid = name
+            .strip_prefix("peer-")
+            .and_then(|s| s.strip_suffix(".lock"))
+            .and_then(|s| s.parse::<u32>().ok());
         let path = entry.path();
         let Ok(file) = OpenOptions::new().read(true).write(true).open(&path) else {
             continue;
         };
         match fs2::FileExt::try_lock_exclusive(&file) {
             Ok(()) => {
+                #[cfg(unix)]
+                let should_remove = {
+                    use std::os::unix::fs::MetadataExt;
+                    let same_inode = file
+                        .metadata()
+                        .ok()
+                        .zip(fs::symlink_metadata(&path).ok())
+                        .is_some_and(|(a, b)| a.dev() == b.dev() && a.ino() == b.ino());
+                    same_inode && !peer_pid.is_some_and(pid_is_alive)
+                };
+                #[cfg(not(unix))]
+                let should_remove = {
+                    let _ = peer_pid;
+                    true
+                };
                 let _ = fs2::FileExt::unlock(&file);
                 drop(file);
-                let _ = fs::remove_file(&path);
+                if should_remove {
+                    let _ = fs::remove_file(&path);
+                }
             }
             Err(error) if is_lock_contended(&error) => {
                 found_live = true;

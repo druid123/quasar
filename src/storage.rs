@@ -502,7 +502,10 @@ pub fn activate_external(destination: &Path, retained_source: Option<&Path>) -> 
         Ok(location) => location,
         Err(_) => {
             let control = profile_directory()?.join("storage-location.json");
-            let original = std::fs::read(&control)?;
+            let original = read_profile_bytes(&control)?.context(crate::tr_format!(
+                "msg.1d23a66be294d193",
+                path = control.display()
+            ))?;
             let mut backup = tempfile::Builder::new()
                 .prefix("storage-location-recovery-")
                 .suffix(".bin")
@@ -514,7 +517,8 @@ pub fn activate_external(destination: &Path, retained_source: Option<&Path>) -> 
             backup.write_all(&original)?;
             backup.as_file().sync_all()?;
             anyhow::ensure!(
-                std::fs::read(backup.path())? == original && std::fs::read(&control)? == original,
+                read_profile_bytes(backup.path())?.as_deref() == Some(original.as_slice())
+                    && read_profile_bytes(&control)?.as_deref() == Some(original.as_slice()),
                 crate::i18n::text("msg.ed615cb0cc579582")
             );
             let _ = backup.keep().map_err(|error| error.error)?;
@@ -665,8 +669,10 @@ fn read_json<T: DeserializeOwned + Default>(path: &Path) -> Result<T> {
     }
 }
 
+const MAX_PROFILE_JSON_BYTES: u64 = 16 * 1024 * 1024;
+
 pub(crate) fn read_profile_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
-    const LIMIT: u64 = 16 * 1024 * 1024;
+    const LIMIT: u64 = MAX_PROFILE_JSON_BYTES;
     let invalid = || crate::tr_format!("msg.1d23a66be294d193", path = path.display());
     match std::fs::symlink_metadata(path) {
         Ok(metadata) => {
@@ -787,8 +793,8 @@ impl JsonSnapshot {
             self.readable = false;
             anyhow::bail!(crate::i18n::text("msg.ff608b8147525391"));
         }
-        write_json(&destination, value)?;
-        self.bytes = read_profile_bytes(&destination)?;
+        let bytes = write_json_bytes(&destination, value)?;
+        self.bytes = Some(bytes);
         Ok(())
     }
 
@@ -828,8 +834,8 @@ impl JsonSnapshot {
         } else {
             None
         };
-        write_json(&destination, value)?;
-        self.bytes = read_profile_bytes(&destination)?;
+        let bytes = write_json_bytes(&destination, value)?;
+        self.bytes = Some(bytes);
         self.readable = true;
         Ok(backup)
     }
@@ -840,7 +846,17 @@ pub fn save<T: Serialize + ?Sized>(name: &str, value: &T) -> Result<()> {
 }
 
 fn write_json<T: Serialize + ?Sized>(destination: &Path, value: &T) -> Result<()> {
-    write_atomic(destination, &serde_json::to_vec_pretty(value)?, false, || Ok(()))
+    write_json_bytes(destination, value).map(|_| ())
+}
+
+fn write_json_bytes<T: Serialize + ?Sized>(destination: &Path, value: &T) -> Result<Vec<u8>> {
+    let bytes = serde_json::to_vec_pretty(value)?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= MAX_PROFILE_JSON_BYTES,
+        crate::tr_format!("msg.1d23a66be294d193", path = destination.display())
+    );
+    write_atomic(destination, &bytes, false, || Ok(()))?;
+    Ok(bytes)
 }
 
 pub(crate) fn write_atomic(

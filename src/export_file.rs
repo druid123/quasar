@@ -39,10 +39,14 @@ pub fn success() {
         .unwrap()
         .push("msg.e2a0147b57683e65");
 }
+fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
 pub fn write_silent(path: &Path, bytes: &[u8]) -> Result<()> {
     validate(path)?;
-    let mut file =
-        tempfile::NamedTempFile::new_in(path.parent().unwrap_or_else(|| Path::new(".")))?;
+    let mut file = tempfile::NamedTempFile::new_in(parent_dir(path))?;
     file.write_all(bytes)?;
     file.as_file().sync_all()?;
     file.persist(path).map_err(|e| e.error)?;

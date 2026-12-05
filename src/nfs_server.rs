@@ -2,12 +2,228 @@ use anyhow::{ensure, Context, Result};
 use eframe::egui;
 use nfsserve::tcp::{NFSTcp, NFSTcpListener};
 use std::{
-    net::SocketAddr,
+    io,
+    net::{Ipv4Addr, SocketAddr},
     path::Path,
-    sync::mpsc,
+    sync::{mpsc, Arc},
     thread::{self, JoinHandle},
     time::Duration,
 };
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::{OwnedSemaphorePermit, Semaphore},
+};
+
+const MAX_CLIENTS: usize = 12;
+const MAX_RPC_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_FRAGMENTS_PER_RECORD: usize = 256;
+const CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+const RECORD_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const BACKEND_IO_TIMEOUT: Duration = Duration::from_secs(30);
+const READ_CHUNK_BYTES: usize = 16 * 1024;
+
+enum RecordRead {
+    Message(Vec<u8>),
+    Eof,
+    Rejected,
+}
+
+fn is_transient_accept_error(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::WouldBlock
+    )
+}
+
+async fn read_bounded_rpc_record<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    idle_timeout: Duration,
+    record_timeout: Duration,
+) -> io::Result<RecordRead> {
+    let mut message = Vec::new();
+    let mut fragments = 0usize;
+    let mut first = true;
+    let mut chunk = [0u8; READ_CHUNK_BYTES];
+    loop {
+        let timeout = if first { idle_timeout } else { record_timeout };
+        let mut header = [0u8; 4];
+        match tokio::time::timeout(timeout, reader.read_exact(&mut header)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) if first && error.kind() == io::ErrorKind::UnexpectedEof => {
+                return Ok(RecordRead::Eof);
+            }
+            Ok(Err(error)) => return Err(error),
+            Err(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "RPC record read timed out",
+                ));
+            }
+        }
+        first = false;
+        fragments += 1;
+        if fragments > MAX_FRAGMENTS_PER_RECORD {
+            return Ok(RecordRead::Rejected);
+        }
+        let marker = u32::from_be_bytes(header);
+        let is_last = (marker & 0x8000_0000) != 0;
+        let length = (marker & 0x7fff_ffff) as usize;
+        if length > MAX_RPC_MESSAGE_BYTES {
+            return Ok(RecordRead::Rejected);
+        }
+        let Some(next_total) = message.len().checked_add(length) else {
+            return Ok(RecordRead::Rejected);
+        };
+        if next_total > MAX_RPC_MESSAGE_BYTES {
+            return Ok(RecordRead::Rejected);
+        }
+        let mut remaining = length;
+        let deadline = tokio::time::Instant::now() + record_timeout;
+        while remaining > 0 {
+            let want = remaining.min(chunk.len());
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "RPC fragment body timed out",
+                ));
+            }
+            let read_len = match tokio::time::timeout(
+                deadline - now,
+                reader.read(&mut chunk[..want]),
+            )
+            .await
+            {
+                Ok(Ok(0)) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated RPC fragment",
+                    ));
+                }
+                Ok(Ok(n)) => n,
+                Ok(Err(error)) => return Err(error),
+                Err(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "RPC fragment body timed out",
+                    ));
+                }
+            };
+            message.extend_from_slice(&chunk[..read_len]);
+            remaining -= read_len;
+        }
+        if is_last {
+            return Ok(RecordRead::Message(message));
+        }
+    }
+}
+
+async fn proxy_client(
+    client: TcpStream,
+    backend_addr: SocketAddr,
+    _permit: OwnedSemaphorePermit,
+) -> io::Result<()> {
+    let _ = client.set_nodelay(true);
+    let backend = match tokio::time::timeout(
+        Duration::from_secs(5),
+        TcpStream::connect(backend_addr),
+    )
+    .await
+    {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(error)) => return Err(error),
+        Err(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "backend connect timed out",
+            ));
+        }
+    };
+    let _ = backend.set_nodelay(true);
+
+    let (mut client_read, mut client_write) = client.into_split();
+    let (mut backend_read, mut backend_write) = backend.into_split();
+
+    let client_to_backend = async {
+        loop {
+            match read_bounded_rpc_record(
+                &mut client_read,
+                CLIENT_IDLE_TIMEOUT,
+                RECORD_READ_TIMEOUT,
+            )
+            .await?
+            {
+                RecordRead::Message(message) => {
+                    let header = (0x8000_0000u32 | (message.len() as u32)).to_be_bytes();
+                    match tokio::time::timeout(BACKEND_IO_TIMEOUT, async {
+                        backend_write.write_all(&header).await?;
+                        backend_write.write_all(&message).await
+                    })
+                    .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => return Err(error),
+                        Err(_) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "backend write timed out",
+                            ));
+                        }
+                    }
+                }
+                RecordRead::Eof | RecordRead::Rejected => return Ok(()),
+            }
+        }
+    };
+
+    let backend_to_client = async {
+        let mut buf = [0u8; READ_CHUNK_BYTES];
+        loop {
+            let n = backend_read.read(&mut buf).await?;
+            if n == 0 {
+                return Ok(());
+            }
+            match tokio::time::timeout(BACKEND_IO_TIMEOUT, client_write.write_all(&buf[..n])).await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => return Err(error),
+                Err(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "client write timed out",
+                    ));
+                }
+            }
+        }
+    };
+
+    tokio::select! {
+        res = client_to_backend => res,
+        res = backend_to_client => res,
+    }
+}
+
+async fn serve_filtered(public_listener: TcpListener, backend_addr: SocketAddr) -> io::Result<()> {
+    let permits = Arc::new(Semaphore::new(MAX_CLIENTS));
+    loop {
+        let (client, _) = match public_listener.accept().await {
+            Ok(pair) => pair,
+            Err(error) if is_transient_accept_error(&error) => continue,
+            Err(error) => return Err(error),
+        };
+        let Ok(permit) = permits.clone().try_acquire_owned() else {
+            drop(client);
+            continue;
+        };
+        tokio::spawn(async move {
+            let _ = proxy_client(client, backend_addr, permit).await;
+        });
+    }
+}
 
 #[derive(Debug)]
 struct NfsPhrase(&'static str);
@@ -60,15 +276,28 @@ impl Server {
                                 .enable_all()
                                 .build()?;
                             runtime.block_on(async {
-                    let listener = NFSTcpListener::bind(&address.to_string(), filesystem).await?;
-                    let address = SocketAddr::new(address.ip(), listener.get_listen_port());
-                    if ready.send(address).is_err() { return Ok(()); }
-                    tokio::select! {
-                        result = listener.handle_forever() => result.context(NfsPhrase("msg.3b438aa47bd2f096")),
-                        _ = stopped => Ok(()),
-                        _ = tokio::time::sleep(lifetime) => Ok(()),
-                    }
-                })
+                                let public_listener = TcpListener::bind(address).await?;
+                                let bound_address = public_listener.local_addr()?;
+                                let backend_listener =
+                                    NFSTcpListener::bind("127.0.0.1:0", filesystem).await?;
+                                let backend_addr = SocketAddr::from((
+                                    Ipv4Addr::LOCALHOST,
+                                    backend_listener.get_listen_port(),
+                                ));
+                                if ready.send(bound_address).is_err() {
+                                    return Ok(());
+                                }
+                                tokio::select! {
+                                    result = backend_listener.handle_forever() => {
+                                        result.context(NfsPhrase("msg.3b438aa47bd2f096"))
+                                    }
+                                    result = serve_filtered(public_listener, backend_addr) => {
+                                        result.context(NfsPhrase("msg.3b438aa47bd2f096"))
+                                    }
+                                    _ = stopped => Ok(()),
+                                    _ = tokio::time::sleep(lifetime) => Ok(()),
+                                }
+                            })
                         })();
                     result
                 })?;
@@ -211,6 +440,8 @@ impl Settings {
                 ui.monospace(format!("{}:/", server.address));
                 let host = if server.address.ip().is_unspecified() {
                     crate::i18n::text("msg.d0d42164822ec09e").to_owned()
+                } else if server.address.is_ipv6() {
+                    format!("[{}]", server.address.ip())
                 } else {
                     server.address.ip().to_string()
                 };

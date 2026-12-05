@@ -209,12 +209,15 @@ fn show_history(ui: &mut egui::Ui, tab: &mut Terminal, animate: bool, error: &mu
                 ui.set_max_height(height);
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.set_width((width - 16.).max(1.));
+                    ui.spacing_mut().scroll.floating = false;
                     egui::ScrollArea::vertical()
+                        .id_salt(("ssh-history-scroll", tab.id))
+                        .auto_shrink([false, true])
                         .max_height(list_height)
                         .scroll_bar_visibility(if needs_scroll {
                             egui::scroll_area::ScrollBarVisibility::AlwaysVisible
                         } else {
-                            egui::scroll_area::ScrollBarVisibility::AlwaysHidden
+                            egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
                         })
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = row_gap;
@@ -310,6 +313,8 @@ fn show_history(ui: &mut egui::Ui, tab: &mut Terminal, animate: bool, error: &mu
         ui.memory_mut(|memory| memory.request_focus(input_id));
     }
 }
+
+
 
 
 

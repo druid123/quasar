@@ -286,15 +286,19 @@ $shortcut.Arguments = $env:CODEBASE_LINK_ARGS
 $shortcut.Description = $env:CODEBASE_LINK_TITLE
 $shortcut.Save()
 "#;
-    let output = Command::new("powershell.exe")
+    let mut command = Command::new(crate::network_diagnostics::windows_powershell_path());
+    command
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .env("CODEBASE_LINK_PATH", &link)
         .env("CODEBASE_LINK_PROGRAM", program)
         .env("CODEBASE_LINK_ARGS", arguments)
         .env("CODEBASE_LINK_TITLE", title)
-        .creation_flags(0x0800_0000)
-        .output()?;
-    if !output.status.success() {
+        .creation_flags(0x0800_0000);
+    let status = crate::protocol_registration::run_with_timeout(
+        &mut command,
+        std::time::Duration::from_secs(30),
+    )?;
+    if !status.success() {
         bail!(crate::i18n::text("msg.bed452f4251db5ce"));
     }
     let bytes = std::fs::read(link)?;

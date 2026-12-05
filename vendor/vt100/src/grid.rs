@@ -973,6 +973,14 @@ impl Grid {
         self.set_pos(Pos { row: 0, col: 0 });
     }
 
+    pub fn origin_mode(&self) -> bool {
+        self.origin_mode
+    }
+
+    pub fn scroll_top(&self) -> u16 {
+        self.scroll_top
+    }
+
     pub fn row_inc_clamp(&mut self, count: u16) {
         let in_scroll_region = self.in_scroll_region();
         self.pos.row = self.pos.row.saturating_add(count);
@@ -1039,13 +1047,13 @@ impl Grid {
         self.col_clamp();
     }
 
-    pub fn col_wrap<F>(&mut self, width: u16, wrap: bool, on_row: F)
+    pub fn col_wrap<F>(&mut self, width: u16, wrap: bool, on_row: F) -> u16
     where
         F: FnMut(&crate::row::Row),
     {
-        if self.pos.col <= self.size.cols() - width {
+        if self.pos.col <= self.size.cols().saturating_sub(width) {
             // we haven't reached the end of the row yet
-            return;
+            return 0;
         }
 
         let mut prev_pos = self.pos;
@@ -1057,17 +1065,15 @@ impl Grid {
             // this case, we want to do the scrolling (via row_inc_scroll)
             // but don't want to set the wrap state (since it never makes
             // sense on a 1-height grid).
-            return;
+            return scrolled;
         }
 
-        prev_pos.row -= scrolled;
+        prev_pos.row = prev_pos.row.saturating_sub(scrolled);
         let new_pos = self.pos;
-        self.drawing_row_mut(prev_pos.row)
-            // we assume self.pos.row is always valid, and so prev_pos.row
-            // must be valid because it is always less than or equal to
-            // self.pos.row
-            .unwrap()
-            .wrap(wrap && prev_pos.row + 1 == new_pos.row);
+        if let Some(row) = self.drawing_row_mut(prev_pos.row) {
+            row.wrap(wrap && prev_pos.row + 1 == new_pos.row);
+        }
+        scrolled
     }
 
     fn row_clamp_top(&mut self, limit_to_scroll_region: bool) -> u16 {

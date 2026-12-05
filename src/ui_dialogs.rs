@@ -520,7 +520,10 @@ pub(crate) fn main_native_window() -> Option<isize> {
 enum NativeMutation {
     RefreshRoot,
     DisableOwner { owner: isize, generation: u64 },
+    EnableOwner { owner: isize },
     StyleChild { child: isize, owner: isize },
+    #[allow(dead_code)]
+    Flush(std::sync::mpsc::Sender<()>),
 }
 #[cfg(windows)]
 static NATIVE_REQUESTED_BLOCKED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
@@ -530,8 +533,12 @@ static NATIVE_REFRESH_PENDING: std::sync::atomic::AtomicBool =
 #[cfg(windows)]
 static MODAL_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 #[cfg(windows)]
-static DISABLED_NON_ROOT_OWNER: std::sync::Mutex<Option<(isize, u64)>> =
-    std::sync::Mutex::new(None);
+fn disabled_non_root_owners(
+) -> &'static std::sync::Mutex<std::collections::HashSet<(isize, u64)>> {
+    static SET: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<(isize, u64)>>> =
+        std::sync::OnceLock::new();
+    SET.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
 #[cfg(windows)]
 static NATIVE_CHILD_PENDING: std::sync::Mutex<Vec<isize>> = std::sync::Mutex::new(Vec::new());
 #[cfg(windows)]
@@ -551,6 +558,7 @@ fn native_mutations() -> &'static std::sync::mpsc::Sender<NativeMutation> {
                         SWP_NOZORDER, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
                     },
                 };
+                let mut disabled_owners = std::collections::HashSet::<isize>::new();
                 while let Ok(command) = receive.recv() {
                     match command {
                         NativeMutation::DisableOwner { owner, generation } => {
@@ -562,21 +570,42 @@ fn native_mutations() -> &'static std::sync::mpsc::Sender<NativeMutation> {
                                 unsafe {
                                     EnableWindow(owner as _, 0);
                                 }
+                                disabled_owners.insert(owner);
+                            }
+                        }
+                        NativeMutation::EnableOwner { owner } => {
+                            disabled_owners.remove(&owner);
+                            if own_window(owner) {
+                                unsafe {
+                                    EnableWindow(owner as _, 1);
+                                }
                             }
                         }
                         NativeMutation::RefreshRoot => {
                             NATIVE_REFRESH_PENDING
                                 .store(false, std::sync::atomic::Ordering::Relaxed);
+                            let blocked = external_modal_active()
+                                || WRAPPER_MODAL_ACTIVE
+                                    .load(std::sync::atomic::Ordering::Acquire);
+                            if !blocked {
+                                for owner in disabled_owners.drain() {
+                                    if own_window(owner) {
+                                        unsafe {
+                                            EnableWindow(owner as _, 1);
+                                        }
+                                    }
+                                }
+                            }
                             if let Some(handle) = main_native_window() {
-                                let blocked = external_modal_active()
-                                    || WRAPPER_MODAL_ACTIVE
-                                        .load(std::sync::atomic::Ordering::Relaxed);
                                 
                                 unsafe {
                                     EnableWindow(handle as _, i32::from(!blocked));
                                 }
                                 
                             }
+                        }
+                        NativeMutation::Flush(done) => {
+                            let _ = done.send(());
                         }
                         NativeMutation::StyleChild { child, owner } => {
                             if let Some(root) = Some(owner).filter(|root| {
@@ -624,12 +653,9 @@ fn native_mutations() -> &'static std::sync::mpsc::Sender<NativeMutation> {
 fn apply_native_enabled() {
     #[cfg(windows)]
     {
-        if main_native_window().is_none() {
-            return;
-        }
         let blocked = u8::from(
             external_modal_active()
-                || WRAPPER_MODAL_ACTIVE.load(std::sync::atomic::Ordering::Relaxed),
+                || WRAPPER_MODAL_ACTIVE.load(std::sync::atomic::Ordering::Acquire),
         );
         if NATIVE_REQUESTED_BLOCKED.swap(blocked, std::sync::atomic::Ordering::Relaxed) == blocked {
             return;
@@ -1002,7 +1028,7 @@ fn restore_modeless_owner_before_close(ctx: &Context, viewport: ViewportId) {
     let _ = (ctx, viewport);
 }
 
-fn finish_frame(ctx: &Context) {
+pub(crate) fn finish_frame(ctx: &Context) {
     ctx.data_mut(|data| {
         let current = data
             .get_temp::<Vec<WindowInstance>>(Id::new("logical-windows-next"))
@@ -1061,10 +1087,35 @@ fn finish_frame(ctx: &Context) {
     let blocked = active.is_some() || external_modal_active();
     WRAPPER_MODAL_ACTIVE.store(blocked, std::sync::atomic::Ordering::Release);
     #[cfg(windows)]
+    {
+        let closed_owner_viewport = ctx.data_mut(|data| {
+            data.get_temp::<ViewportId>(Id::new(("logical-window-owner", closed)))
+        });
+        if let Some(closed_owner_vp) = closed_owner_viewport {
+            let root = main_native_window().unwrap_or(0);
+            if let Some(closed_owner_hwnd) = ctx
+                .data_mut(|data| {
+                    data.get_temp::<isize>(Id::new((
+                        "qzartec-native-viewport-hwnd",
+                        closed_owner_vp,
+                    )))
+                })
+                .filter(|handle| *handle != root && own_window(*handle))
+            {
+                if let Ok(mut guard) = disabled_non_root_owners().lock() {
+                    guard.retain(|(hwnd, _)| *hwnd != closed_owner_hwnd);
+                }
+                let _ = native_mutations().send(NativeMutation::EnableOwner {
+                    owner: closed_owner_hwnd,
+                });
+            }
+        }
+    }
+    #[cfg(windows)]
     if !blocked {
         MODAL_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        if let Ok(mut guard) = DISABLED_NON_ROOT_OWNER.lock() {
-            *guard = None;
+        if let Ok(mut guard) = disabled_non_root_owners().lock() {
+            guard.clear();
         }
     }
     #[cfg(windows)]
@@ -1110,11 +1161,7 @@ fn finish_frame(ctx: &Context) {
         }
         NATIVE_REQUESTED_BLOCKED.store(u8::from(blocked), std::sync::atomic::Ordering::Relaxed);
         if !blocked {
-            if !NATIVE_REFRESH_PENDING.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                if native_mutations().send(NativeMutation::RefreshRoot).is_err() {
-                    NATIVE_REFRESH_PENDING.store(false, std::sync::atomic::Ordering::Relaxed);
-                }
-            }
+            let _ = native_mutations().send(NativeMutation::RefreshRoot);
             refresh_own_window_cursor();
         }
     }
@@ -1179,8 +1226,12 @@ pub fn begin_frame(ctx: &Context) {
         #[cfg(windows)]
         if was_held {
             MODAL_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-            if let Ok(mut guard) = DISABLED_NON_ROOT_OWNER.lock() {
-                *guard = None;
+            if let Ok(mut guard) = disabled_non_root_owners().lock() {
+                guard.clear();
+            }
+            if !external_modal_active() {
+                NATIVE_REQUESTED_BLOCKED.store(2, std::sync::atomic::Ordering::Relaxed);
+                let _ = native_mutations().send(NativeMutation::RefreshRoot);
             }
         }
     }
@@ -1247,8 +1298,8 @@ fn claim_modal(ctx: &Context, viewport: ViewportId, confirmation: bool) -> bool 
     #[cfg(windows)]
     if !was_active {
         MODAL_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        if let Ok(mut guard) = DISABLED_NON_ROOT_OWNER.lock() {
-            *guard = None;
+        if let Ok(mut guard) = disabled_non_root_owners().lock() {
+            guard.clear();
         }
     }
     #[cfg(not(windows))]
@@ -1826,16 +1877,9 @@ impl<'a> Window<'a> {
                     let root = main_native_window().unwrap_or(0);
                     if let Some(native_owner) = native_owner.filter(|handle| *handle != root && own_window(*handle)) {
                         let generation = MODAL_GENERATION.load(std::sync::atomic::Ordering::Acquire);
-                        let should_send = DISABLED_NON_ROOT_OWNER
+                        let should_send = disabled_non_root_owners()
                             .lock()
-                            .map(|mut guard| {
-                                if *guard != Some((native_owner, generation)) {
-                                    *guard = Some((native_owner, generation));
-                                    true
-                                } else {
-                                    false
-                                }
-                            })
+                            .map(|mut guard| guard.insert((native_owner, generation)))
                             .unwrap_or(false);
                         if should_send {
                             let _ = native_mutations().send(NativeMutation::DisableOwner {

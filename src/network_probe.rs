@@ -184,6 +184,16 @@ pub(crate) fn netbios_name(ip: Ipv4Addr) -> Option<String> {
     None
 }
 
+fn sanitize_dns_name(raw: &str, ip: IpAddr) -> Option<String> {
+    let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let name = cleaned.trim().trim_end_matches('.');
+    if !name.is_empty() && name != ip.to_string() {
+        Some(name.to_owned())
+    } else {
+        None
+    }
+}
+
 pub(crate) fn reverse_dns(ip: IpAddr) -> Option<String> {
     let fallback = |ip: IpAddr| match ip {
         IpAddr::V4(v4) => netbios_name(v4).filter(|name| name != &v4.to_string()),
@@ -255,11 +265,9 @@ pub(crate) fn reverse_dns(ip: IpAddr) -> Option<String> {
                 if let Some(name) = CStr::from_bytes_until_nul(&host)
                     .ok()
                     .and_then(|c| c.to_str().ok())
+                    .and_then(|raw| sanitize_dns_name(raw, ip))
                 {
-                    let name = name.trim().trim_end_matches('.');
-                    if !name.is_empty() && name != ip.to_string() {
-                        return Some(name.to_owned());
-                    }
+                    return Some(name);
                 }
             }
         }
@@ -308,11 +316,12 @@ pub(crate) fn reverse_dns(ip: IpAddr) -> Option<String> {
             }
         };
         if rc == 0 {
-            if let Ok(name) = unsafe { CStr::from_ptr(host.as_ptr()) }.to_str() {
-                let name = name.trim().trim_end_matches('.');
-                if !name.is_empty() && name != ip.to_string() {
-                    return Some(name.to_owned());
-                }
+            if let Some(name) = unsafe { CStr::from_ptr(host.as_ptr()) }
+                .to_str()
+                .ok()
+                .and_then(|raw| sanitize_dns_name(raw, ip))
+            {
+                return Some(name);
             }
         }
         fallback(ip)
@@ -374,27 +383,48 @@ pub(crate) fn echo(ip: IpAddr, ttl: u8, timeout: u32) -> Result<Echo> {
 }
 
 #[cfg(windows)]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RequestOptions {
+    ttl: u8,
+    tos: u8,
+    flags: u8,
+    options_size: u8,
+    options_data: *mut u8,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ReplyOptions {
+    ttl: u8,
+    tos: u8,
+    flags: u8,
+    options_size: u8,
+    #[cfg(target_pointer_width = "64")]
+    options_data: u32,
+    #[cfg(not(target_pointer_width = "64"))]
+    options_data: *mut u8,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct Reply {
+    address: u32,
+    status: u32,
+    rtt: u32,
+    size: u16,
+    reserved: u16,
+    #[cfg(target_pointer_width = "64")]
+    data: u32,
+    #[cfg(not(target_pointer_width = "64"))]
+    data: *mut std::ffi::c_void,
+    options: ReplyOptions,
+}
+
+#[cfg(windows)]
 fn echo_v4(ip: Ipv4Addr, ttl: u8, timeout: u32) -> Result<Echo> {
     use std::ffi::c_void;
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct Options {
-        ttl: u8,
-        tos: u8,
-        flags: u8,
-        size: u8,
-        data: u32,
-    }
-    #[repr(C)]
-    struct Reply {
-        address: u32,
-        status: u32,
-        rtt: u32,
-        size: u16,
-        reserved: u16,
-        data: u32,
-        options: Options,
-    }
     #[link(name = "iphlpapi")]
     extern "system" {
         fn IcmpCreateFile() -> isize;
@@ -404,7 +434,7 @@ fn echo_v4(ip: Ipv4Addr, ttl: u8, timeout: u32) -> Result<Echo> {
             destination: u32,
             request: *const c_void,
             size: u16,
-            options: *const Options,
+            options: *const RequestOptions,
             reply: *mut c_void,
             reply_size: u32,
             timeout: u32,
@@ -423,12 +453,12 @@ fn echo_v4(ip: Ipv4Addr, ttl: u8, timeout: u32) -> Result<Echo> {
         }
     }
     let guard = Guard(handle);
-    let options = Options {
+    let options = RequestOptions {
         ttl,
         tos: 0,
         flags: 0,
-        size: 0,
-        data: 0,
+        options_size: 0,
+        options_data: std::ptr::null_mut(),
     };
     let payload = [0x51u8; 32];
     let mut buffer = vec![0u64; 128];
@@ -603,16 +633,37 @@ pub(crate) fn echo_replied(ip: IpAddr) -> bool {
     }
 }
 #[allow(dead_code)]
+fn parse_hop_ip_token(tok: &str) -> Option<IpAddr> {
+    let stripped = tok.trim_matches(|c| c == '(' || c == ')');
+    stripped.parse::<IpAddr>().ok().or_else(|| {
+        stripped
+            .strip_suffix(':')
+            .map(|t| t.trim_matches(|c| c == '(' || c == ')'))
+            .and_then(|t| t.parse::<IpAddr>().ok())
+    })
+}
+
+#[allow(dead_code)]
+fn linux_ping_timeout_echo(ttl: u8) -> Echo {
+    Echo {
+        ip: String::new(),
+        status: 11010,
+        rtt_ms: None,
+        ttl,
+    }
+}
+
+#[allow(dead_code)]
 fn parse_linux_ping_output(ip: IpAddr, stdout: &str) -> Option<Echo> {
     let mut rtt_ms = None;
     let mut ttl = 64u8;
     for line in stdout.lines() {
         let lower = line.to_ascii_lowercase();
-        if lower.contains("time exceeded") || lower.contains("hop limit") {
-            if let Some(hop_ip) = line
-                .split_whitespace()
-                .find_map(|tok| tok.trim_end_matches(':').parse::<IpAddr>().ok())
-            {
+        if lower.contains("time exceeded")
+            || lower.contains("time to live exceeded")
+            || lower.contains("hop limit")
+        {
+            if let Some(hop_ip) = line.split_whitespace().find_map(parse_hop_ip_token) {
                 return Some(Echo {
                     ip: hop_ip.to_string(),
                     status: 11013,
@@ -678,12 +729,7 @@ pub(crate) fn echo(ip: IpAddr, ttl: u8, timeout: u32) -> Result<Echo> {
             ttl,
         });
     }
-    Ok(Echo {
-        ip: ip.to_string(),
-        status: 11010,
-        rtt_ms: None,
-        ttl: 0,
-    })
+    Ok(linux_ping_timeout_echo(ttl))
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]

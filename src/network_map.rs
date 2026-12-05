@@ -192,6 +192,27 @@ pub(crate) fn table_rows(hosts: &[Host]) -> Vec<Vec<String>> {
     rows
 }
 
+fn percent_decode(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 pub(crate) struct Server {
     address: String,
     token: String,
@@ -246,10 +267,16 @@ impl Server {
             while !stop.load(Ordering::Relaxed) {
                 let (mut socket, peer) = match listener.accept() { Ok(v) => v, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => { thread::sleep(Duration::from_millis(25)); continue; }, Err(_) => break };
                 if !peer.ip().is_loopback() { continue; }
+                if socket.set_nonblocking(false).is_err() { continue; }
                 let _ = socket.set_read_timeout(Some(Duration::from_millis(300))); let _ = socket.set_write_timeout(Some(Duration::from_millis(500)));
                 let mut request = Vec::new(); let mut chunk = [0u8; 1024];
                 while request.len() < 8192 && !request.windows(4).any(|w| w == b"\r\n\r\n") {
-                    match socket.read(&mut chunk) { Ok(0) | Err(_) => break, Ok(n) => request.extend_from_slice(&chunk[..n]) }
+                    match socket.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => request.extend_from_slice(&chunk[..n]),
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
                 }
                 let request = String::from_utf8_lossy(&request); let mut lines = request.lines();
                 let first: Vec<_> = lines.next().unwrap_or("").split_whitespace().collect();
@@ -272,21 +299,59 @@ impl Server {
                         "stop-topology" | "stop-map" => { let _ = send.send((route.into(),String::new())); ("200 OK","application/json","{\"queued\":true}".into()) },
                         _ => {
                             let pieces: Vec<_> = route.split('/').collect();
-                            if pieces.len()==5&&pieces[0]=="position"&&snapshot.lock().is_ok_and(|s|s.hosts.iter().any(|h|h.ip==pieces[1])) {
-                                let values:Vec<_>=pieces[2..].iter().filter_map(|v|v.parse::<f32>().ok().filter(|n|n.is_finite()&&n.abs()<=10000.)).collect();
-                                if values.len()==3&&positions.len()<65536 {
-                                    let mut updated = positions.clone();
-                                    updated.insert(pieces[1].into(),[values[0],values[1],values[2]]);
-                                    match positions_snapshot.save("network-node-positions.json", &updated) {
-                                        Ok(()) => positions = updated,
-                                        Err(error) => { let _ = send.send(("storage-error".into(), format!("{error:#}"))); },
+                            if pieces.len() == 5 && pieces[0] == "position" {
+                                if let Some(decoded_ip) = percent_decode(pieces[1]) {
+                                    if snapshot
+                                        .lock()
+                                        .is_ok_and(|s| s.hosts.iter().any(|h| h.ip == decoded_ip))
+                                    {
+                                        let values: Vec<_> = pieces[2..]
+                                            .iter()
+                                            .filter_map(|v| {
+                                                v.parse::<f32>()
+                                                    .ok()
+                                                    .filter(|n| n.is_finite() && n.abs() <= 10000.)
+                                            })
+                                            .collect();
+                                        if values.len() == 3 && positions.len() < 65536 {
+                                            let mut updated = positions.clone();
+                                            updated.insert(
+                                                decoded_ip,
+                                                [values[0], values[1], values[2]],
+                                            );
+                                            match positions_snapshot
+                                                .save("network-node-positions.json", &updated)
+                                            {
+                                                Ok(()) => positions = updated,
+                                                Err(error) => {
+                                                    let _ = send.send((
+                                                        "storage-error".into(),
+                                                        format!("{error:#}"),
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                        ("200 OK", "application/json", "{}".into())
+                                    } else {
+                                        ("404 Not Found", "text/plain", "Not found".into())
                                     }
+                                } else {
+                                    ("404 Not Found", "text/plain", "Not found".into())
                                 }
-                                ("200 OK","application/json","{}".into())
-                            } else if pieces.len() == 2 && matches!(pieces[0], "scan" | "ping" | "trace") && pieces[1].parse::<IpAddr>().is_ok() {
-                                let _ = send.send((pieces[0].into(),pieces[1].into()));
-                                ("200 OK", "application/json", "{\"queued\":true}".into())
-                            } else { ("404 Not Found", "text/plain", "Not found".into()) }
+                            } else if pieces.len() == 2
+                                && matches!(pieces[0], "scan" | "ping" | "trace")
+                            {
+                                if let Some(ip) = percent_decode(pieces[1])
+                                    .and_then(|s| s.parse::<IpAddr>().ok())
+                                {
+                                    let _ = send.send((pieces[0].into(), ip.to_string()));
+                                    ("200 OK", "application/json", "{\"queued\":true}".into())
+                                } else {
+                                    ("404 Not Found", "text/plain", "Not found".into())
+                                }
+                            } else {
+                                ("404 Not Found", "text/plain", "Not found".into())
+                            }
                         }
                     }
                 };

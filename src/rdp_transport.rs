@@ -637,6 +637,23 @@ impl Profile {
         self.nla && self.vmconnect.is_none() && !self.smartcard_login
     }
 
+    pub(crate) fn requires_gateway_password(&self) -> bool {
+        self.gateway_mode != GatewayMode::Disabled
+            && !self.gateway_same_account
+            && !self.uses_gateway_smartcard()
+    }
+
+    pub(crate) fn uses_vault_password(&self) -> bool {
+        self.vmconnect.is_none() && (!self.smartcard_login || self.requires_gateway_password())
+    }
+
+    pub(crate) fn needs_credentials_prompt(&self, credentials: &crate::vault::Credentials) -> bool {
+        self.smartcard_login
+            || self.uses_gateway_smartcard()
+            || (self.requires_password() && credentials.password.is_empty())
+            || (self.requires_gateway_password() && credentials.gateway_password.is_empty())
+    }
+
     pub fn physical_size(&self) -> (u32, u32) {
         let millimeters = |pixels| (u32::from(pixels) * 254 / 960).clamp(10, 10_000);
         (millimeters(self.width), millimeters(self.height))

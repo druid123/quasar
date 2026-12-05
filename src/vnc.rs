@@ -175,6 +175,7 @@ struct Client {
     connection: Option<Connection>,
     connected: bool,
     password: Zeroizing<String>,
+    vault_password: bool,
     tiles: Vec<ScreenTile>,
     cursor: Option<Cursor>,
     width: u16,
@@ -226,6 +227,7 @@ impl Client {
             connection: None,
             connected: false,
             password: Zeroizing::new(String::new()),
+            vault_password: false,
             tiles: Vec::new(),
             cursor: None,
             width: 0,
@@ -276,6 +278,8 @@ impl Client {
             .ssh
             .as_ref()
             .map(|profile| format!("{}@{}:{}", profile.user, profile.host, profile.port));
+        let password = std::mem::take(&mut self.password);
+        self.vault_password = false;
         self.connection = Some(Connection::start(
             crate::rfb::Options {
                 host: self.profile.host.clone(),
@@ -287,7 +291,7 @@ impl Client {
                 ssh: self.profile.ssh.clone(),
                 agent_socket: agent_socket.map(std::path::Path::to_owned),
             },
-            Zeroizing::new(self.password.to_string()),
+            password,
         ));
     }
 
@@ -303,6 +307,8 @@ impl Client {
         self.pending_key_releases.clear();
         self.pending_pointer_release = None;
         self.pointer = None;
+        self.password.zeroize();
+        self.vault_password = false;
         self.clipboard.zeroize();
         self.status = VncStatus::Phrase(status);
     }
@@ -860,6 +866,7 @@ impl Client {
                         .clicked()
                 {
                     self.password.zeroize();
+                    self.vault_password = false;
                 }
                 if crate::ui_widgets::primary_action(
                     ui,
@@ -869,12 +876,17 @@ impl Client {
                 {
                     self.start(agent_socket);
                 }
-                ui.add(
-                    egui::TextEdit::singleline(&mut *self.password)
-                        .password(true)
-                        .hint_text(crate::i18n::text("msg.36515cb5525b5ff5"))
-                        .desired_width(f32::INFINITY),
-                );
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut *self.password)
+                            .password(true)
+                            .hint_text(crate::i18n::text("msg.36515cb5525b5ff5"))
+                            .desired_width(f32::INFINITY),
+                    )
+                    .changed()
+                {
+                    self.vault_password = false;
+                }
             });
             if let Some(ssh) = &self.profile.ssh {
                 ui.small(crate::tr_format!(
@@ -1486,7 +1498,7 @@ impl Manager {
             self.saved_waiting = false;
             if self.password.is_empty() || self.vault_password {
                 self.password.zeroize();
-                self.password = std::mem::take(&mut credentials.password);
+                self.password = credentials.password.clone();
                 self.vault_password = true;
                 self.credential_save.loaded();
                 used = true;
@@ -1496,13 +1508,16 @@ impl Manager {
             if client.connection.is_some() || credential_key(&client.profile) != key {
                 continue;
             }
+            if !client.vault_password && !client.password.is_empty() {
+                continue;
+            }
             client.password.zeroize();
-            client.password = Zeroizing::new(if used {
-                credentials.password.clone()
-            } else {
-                std::mem::take(&mut credentials.password)
-            });
+            client.password = Zeroizing::new(credentials.password.clone());
+            client.vault_password = true;
             used = true;
+        }
+        if used {
+            credentials.password.zeroize();
         }
     }
 
@@ -1512,6 +1527,26 @@ impl Manager {
             self.vault_password = false;
             self.credential_save.changed();
         }
+        for client in &mut self.clients {
+            if client.vault_password {
+                client.password.zeroize();
+                client.vault_password = false;
+            }
+        }
+    }
+
+    fn close_client(&mut self, index: usize) {
+        if index >= self.clients.len() {
+            return;
+        }
+        self.clients[index].release();
+        self.clients.remove(index);
+        if index < self.selected {
+            self.selected -= 1;
+        }
+        self.selected = self.selected.min(self.clients.len().saturating_sub(1));
+        self.outgoing.zeroize();
+        self.persist();
     }
 
     pub fn show_connection_form(&mut self) {
@@ -1657,6 +1692,7 @@ impl Manager {
                             if ui.add(egui::TextEdit::singleline(&mut self.password)
                                 .id(egui::Id::new(Self::PASSWORD_INPUT_ID))
                                 .password(true)).changed() {
+                                self.vault_password = false;
                                 self.credential_save.field_changed(vault::CredentialField::Password);
                             }
                             if crate::ui_widgets::icon_button(
@@ -1944,10 +1980,7 @@ impl Manager {
                 }
             }
             if let Some(index) = close {
-                self.clients.remove(index);
-                self.selected = self.selected.min(self.clients.len().saturating_sub(1));
-                self.outgoing.zeroize();
-                self.persist();
+                self.close_client(index);
             }
             if let Some(client) = self.clients.get_mut(self.selected) {
                 client.show(
@@ -1975,6 +2008,7 @@ impl Manager {
         });
         if !open {
             self.password.zeroize();
+            self.vault_password = false;
             self.outgoing.zeroize();
             for client in &mut self.clients {
                 client.release();

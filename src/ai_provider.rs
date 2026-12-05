@@ -878,8 +878,7 @@ pub(crate) fn mask_exact_key(text: &str, key: &str) -> String {
 }
 
 pub(crate) fn redact_with_key(text: &str, key: &str) -> String {
-    let masked = Zeroizing::new(mask_exact_key(text, key));
-    let sanitized = Zeroizing::new(crate::ai_security::redact_text(&masked));
+    let sanitized = Zeroizing::new(crate::ai_security::redact_text(text));
     mask_exact_key(&sanitized, key)
 }
 
@@ -1034,7 +1033,10 @@ fn resolve_cli_launch(
     Ok(CliLaunch::native(executable))
 }
 
-fn cli_command(config: &Config, cwd: &std::path::Path) -> Result<std::process::Command> {
+fn cli_command(
+    config: &Config,
+    cwd: &std::path::Path,
+) -> Result<(std::process::Command, Option<crate::network_proxy::HttpBridge>)> {
     let launch = config.cli_launch()?;
     let mut command = std::process::Command::new(&launch.program);
     command.args(&launch.prefix);
@@ -1090,7 +1092,7 @@ fn cli_command(config: &Config, cwd: &std::path::Path) -> Result<std::process::C
     ] {
         command.env_remove(variable);
     }
-    let _command_proxy = crate::network_proxy::configure_command(&mut command, true)?;
+    let command_proxy = crate::network_proxy::configure_command(&mut command, true)?;
     if !config.model.trim().is_empty() {
         command.args(["--model", config.model.trim()]);
     }
@@ -1213,7 +1215,7 @@ fn cli_command(config: &Config, cwd: &std::path::Path) -> Result<std::process::C
         }
         _ => bail!(ProviderPhrase("msg.d9510b84091cce4d")),
     }
-    Ok(command)
+    Ok((command, command_proxy))
 }
 
 async fn bounded_read(mut reader: impl tokio::io::AsyncRead + Unpin) -> Result<Zeroizing<Vec<u8>>> {
@@ -1359,7 +1361,7 @@ async fn require_cli_version(
 ) -> Result<()> {
     require_active(enabled, cancelled)?;
     let launch = config.cli_launch()?;
-    let controlled = cli_command(config, cwd)?;
+    let (controlled, _command_proxy) = cli_command(config, cwd)?;
     let mut command = std::process::Command::new(&launch.program);
     command
         .args(&launch.prefix)
@@ -1433,7 +1435,7 @@ async fn request_cli(
     if config.provider == Provider::ClaudeCli {
         cli_policy::claude_local_policy_absent()?;
     }
-    let mut command = cli_command(config, work.path())?;
+    let (mut command, _command_proxy) = cli_command(config, work.path())?;
     if config.provider == Provider::ClaudeCli {
         command.env("ANTHROPIC_API_KEY", key);
     }

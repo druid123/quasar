@@ -94,7 +94,7 @@ impl Document {
 
 enum Outcome {
     Opened(Document),
-    Saved(Source),
+    Saved(Source, String),
     Cancelled,
 }
 
@@ -189,7 +189,7 @@ impl Editor {
                                     };
                                     let result = save_document(&path, &text, format, expected)?;
                                     crate::export_file::success();
-                                    Ok(Outcome::Saved(result))
+                                    Ok(Outcome::Saved(result, text))
                                 });
                             } else {
                                 self.background(move || Ok(Outcome::Opened(open_document(&path)?)));
@@ -331,8 +331,8 @@ impl Editor {
                 self.just_saved = false;
                 self.message = Some("msg.57c8c1fa590b3162");
             }
-            Ok(Outcome::Saved(source)) => {
-                self.document.saved.clone_from(&self.document.text);
+            Ok(Outcome::Saved(source, saved_text)) => {
+                self.document.saved = saved_text;
                 self.document.source = Some(source);
                 self.just_saved = true;
                 self.message = None;
@@ -406,12 +406,13 @@ impl Editor {
                 self.saved_at = None;
                 self.just_saved = false;
                 self.background(move || {
-                    Ok(Outcome::Saved(save_document(
+                    let saved = save_document(
                         &source.path,
                         &text,
                         format,
                         Some(source.digest),
-                    )?))
+                    )?;
+                    Ok(Outcome::Saved(saved, text))
                 });
                 return;
             }
@@ -435,6 +436,7 @@ impl Editor {
     fn show_body(&mut self, ui: &mut egui::Ui) {
         let enabled = self.pending.is_none()
             && self.confirmation.is_none()
+            && self.save_confirmation.is_none()
             && self.picker.is_none()
             && self.picker_request.is_none();
         if self.just_saved {
@@ -721,8 +723,39 @@ impl Editor {
     }
 }
 
+fn open_nofollow_readonly(path: &Path) -> std::io::Result<File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000);
+    }
+    options.open(path)
+}
+
 fn read_file(path: &Path) -> Result<(Vec<u8>, fs::Permissions)> {
-    let metadata = fs::symlink_metadata(path)?;
+    let file = match open_nofollow_readonly(path) {
+        Ok(file) => file,
+        Err(error) => {
+            #[cfg(unix)]
+            if error.raw_os_error() == Some(libc::ELOOP) {
+                return Err(DocumentError::Phrase("msg.2fdbce7f4fe0b3c2"));
+            }
+            if fs::symlink_metadata(path)
+                .is_ok_and(|metadata| !metadata.is_file() || crate::sftp::local_link(&metadata))
+            {
+                return Err(DocumentError::Phrase("msg.2fdbce7f4fe0b3c2"));
+            }
+            return Err(error.into());
+        }
+    };
+    let metadata = file.metadata()?;
     if !metadata.is_file() || crate::sftp::local_link(&metadata) {
         return Err(DocumentError::Phrase("msg.2fdbce7f4fe0b3c2"));
     }
@@ -730,9 +763,7 @@ fn read_file(path: &Path) -> Result<(Vec<u8>, fs::Permissions)> {
         return Err(DocumentError::Phrase("msg.5826124bc84b61e3"));
     }
     let mut bytes = Vec::new();
-    File::open(path)?
-        .take(MAX_BYTES + 1)
-        .read_to_end(&mut bytes)?;
+    file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_BYTES {
         return Err(DocumentError::Phrase("msg.5826124bc84b61e3"));
     }

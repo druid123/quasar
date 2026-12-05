@@ -425,7 +425,9 @@ impl App {
             Setting(setting) => {
                 let window = ui_dialogs::Window::new(setting.key());
                 match setting {
-                    crate::navigation_menu::Setting::Appearance => return self.appearance.open_setup(),
+                    crate::navigation_menu::Setting::Appearance => {
+                        (&mut self.appearance.visible, window)
+                    }
                     crate::navigation_menu::Setting::Vault => {
                         let id = self.vault.window_id();
                         self.vault.open_settings();
@@ -462,3 +464,5 @@ impl App {
         open_window(ctx, visible, window);
     }
 }
+
+

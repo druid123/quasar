@@ -55,8 +55,19 @@ impl std::fmt::Display for PublicationUnknown {
     }
 }
 impl std::error::Error for PublicationUnknown {}
+fn is_definite_client_rejection<E>(error: &aws_sdk_s3::error::SdkError<E>) -> bool {
+    matches!(
+        error,
+        aws_sdk_s3::error::SdkError::ServiceError(service)
+            if matches!(service.raw().status().as_u16(), 400..=499)
+                && !matches!(service.raw().status().as_u16(), 408 | 429)
+    )
+}
+
 async fn publish<T, E>(
-    request: impl std::future::Future<Output = std::result::Result<T, E>>,
+    request: impl std::future::Future<
+        Output = std::result::Result<T, aws_sdk_s3::error::SdkError<E>>,
+    >,
     progress: &Transfer,
     path: &str,
 ) -> Result<T>
@@ -69,6 +80,9 @@ where
         result = tokio::time::timeout(Duration::from_secs(120), request) => {
             match result {
                 Ok(Ok(value)) => Ok(value),
+                Ok(Err(error)) if is_definite_client_rejection(&error) => {
+                    Err(anyhow::Error::new(error))
+                }
                 Ok(Err(error)) => Err(anyhow::Error::new(error)).context(PublicationUnknown(path.into())),
                 Err(error) => Err(anyhow::Error::new(error)).context(PublicationUnknown(path.into())),
             }
@@ -92,7 +106,7 @@ pub(super) async fn file(
         .context(UploadPhrase("msg.07cd5da8d2d123eb"))?;
     let key = format!("{prefix}{name}");
     ensure!(key.len() <= 1024, UploadPhrase("msg.b6c02959c051c3fe"));
-    let initial = stamp(&path)?;
+    let (source, initial) = open_source(&path)?;
     ensure!(
         initial.size <= MAX_PART * MAX_PARTS,
         UploadPhrase("msg.a91d6dcaafa43b5f")
@@ -100,11 +114,11 @@ pub(super) async fn file(
     progress.total.store(initial.size, Ordering::Relaxed);
     if initial.size <= PART_SIZE {
         let mut bytes = Vec::with_capacity(initial.size as usize);
-        File::open(&path)?
+        (&source)
             .take(initial.size + 1)
             .read_to_end(&mut bytes)?;
         ensure!(
-            bytes.len() as u64 == initial.size && stamp(&path)? == initial,
+            bytes.len() as u64 == initial.size && stamp_file(&source)? == initial,
             UploadPhrase("msg.d4954a320a4a10c5")
         );
         if cancelled(progress) {
@@ -130,11 +144,6 @@ pub(super) async fn file(
             response.version_id(),
         )));
     }
-    let source = File::open(&path)?;
-    ensure!(
-        stamp(&path)? == initial,
-        UploadPhrase("msg.d4954a320a4a10c5")
-    );
     let opened = tokio::time::timeout(
         Duration::from_secs(25),
         client
@@ -156,7 +165,6 @@ pub(super) async fn file(
         bucket,
         &key,
         id,
-        &path,
         &source,
         initial,
         progress,
@@ -209,7 +217,6 @@ async fn multipart(
     bucket: &str,
     key: &str,
     id: &str,
-    path: &Path,
     source: &File,
     initial: Stamp,
     progress: &Transfer,
@@ -223,7 +230,7 @@ async fn multipart(
             return Ok(None);
         }
         ensure!(
-            stamp(path)? == initial,
+            stamp_file(source)? == initial,
             UploadPhrase("msg.f0ed0aa8fd0d5074")
         );
         let count = part_size.min(initial.size - offset);
@@ -268,7 +275,7 @@ async fn multipart(
         progress.bytes.store(offset, Ordering::Relaxed);
     }
     ensure!(
-        stamp(path)? == initial,
+        stamp_file(source)? == initial,
         UploadPhrase("msg.f0ed0aa8fd0d5074")
     );
     if cancelled(progress) {
@@ -310,8 +317,30 @@ fn part_size(size: u64) -> u64 {
     PART_SIZE.max(size.div_ceil(MAX_PARTS))
 }
 
-fn stamp(path: &Path) -> Result<Stamp> {
-    let metadata = fs::symlink_metadata(path).context(UploadPhrase("msg.2fc6c99e377780dd"))?;
+fn open_source(path: &Path) -> Result<(File, Stamp)> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000);
+    }
+    let file = options
+        .open(path)
+        .context(UploadPhrase("msg.2fc6c99e377780dd"))?;
+    let initial = stamp_file(&file)?;
+    Ok((file, initial))
+}
+
+fn stamp_file(file: &File) -> Result<Stamp> {
+    let metadata = file
+        .metadata()
+        .context(UploadPhrase("msg.2fc6c99e377780dd"))?;
     ensure!(
         metadata.is_file() && !crate::sftp::local_link(&metadata),
         UploadPhrase("msg.2fdbce7f4fe0b3c2")

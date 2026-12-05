@@ -96,9 +96,26 @@ impl Shared {
 
 impl ClipboardOverlay for Shared {
     fn paste(&self) -> Option<String> {
-        let state = self.lock();
-        let (deadline, item) = state.item.as_ref()?;
-        (Instant::now() < *deadline).then(|| item.paste()).flatten()
+        let (deadline, item) = {
+            let state = self.lock();
+            let (deadline, item) = state.item.as_ref()?;
+            (*deadline, item.clone())
+        };
+        if Instant::now() >= deadline {
+            return None;
+        }
+        let pasted = item.paste();
+        if pasted.is_none() {
+            let mut state = self.lock();
+            if state
+                .item
+                .as_ref()
+                .is_some_and(|(_, active)| Arc::ptr_eq(active, &item))
+            {
+                state.item = None;
+            }
+        }
+        pasted
     }
 
     fn revoke(&self) {
@@ -169,19 +186,259 @@ impl Drop for Clipboard {
 }
 
 #[cfg(any(not(windows), test))]
-mod platform {
+mod unix_backend {
     use super::Zeroizing;
+    use std::sync::Mutex;
 
-    pub(super) struct Item(Zeroizing<String>);
+    pub(super) trait SystemClipboard: Send + Sync {
+        fn write(&self, text: &str) -> Result<(), ()>;
+        fn read(&self) -> Result<Option<Zeroizing<String>>, ()>;
+        fn clear(&self) -> Result<(), ()>;
+    }
+
+    pub(super) struct GuardedItem<B: SystemClipboard> {
+        backend: B,
+        secret: Mutex<Option<Zeroizing<String>>>,
+    }
+
+    impl<B: SystemClipboard> GuardedItem<B> {
+        pub(super) fn copy(backend: B, password: Zeroizing<String>) -> Result<Self, ()> {
+            backend.write(&password)?;
+            Ok(Self {
+                backend,
+                secret: Mutex::new(Some(password)),
+            })
+        }
+
+        pub(super) fn paste(&self) -> Option<String> {
+            let mut guard = self
+                .secret
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let expected = guard.as_ref()?;
+            let current = self.backend.read().ok().flatten();
+            if current.as_deref().map(String::as_str) == Some(expected.as_str()) {
+                Some(expected.as_str().to_owned())
+            } else {
+                // External clipboard modification (or empty/unreadable): immediately zeroize.
+                *guard = None;
+                None
+            }
+        }
+
+        pub(super) fn clear(&self) -> bool {
+            let mut guard = self
+                .secret
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let Some(expected) = guard.as_ref() else {
+                return true;
+            };
+            let current = match self.backend.read() {
+                Ok(current) => current,
+                Err(()) => return false,
+            };
+            if current.as_deref().map(String::as_str) != Some(expected.as_str()) {
+                *guard = None;
+                return true;
+            }
+            if self.backend.clear().is_ok() {
+                *guard = None;
+                true
+            } else {
+                false
+            }
+        }
+
+        
+    }
+}
+
+
+
+#[cfg(all(not(windows), not(test)))]
+mod platform {
+    use super::unix_backend::{GuardedItem, SystemClipboard};
+    use super::Zeroizing;
+    use std::io::{Read, Write};
+    use std::process::{Child, Command, ExitStatus, Stdio};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    const COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
+    const MAX_CLIPBOARD_BYTES: u64 = 4 * 1024 * 1024;
+
+    #[derive(Clone, Copy)]
+    enum Tool {
+        Wayland,
+        Xclip,
+        Xsel,
+    }
+
+    fn wait_with_timeout(mut child: Child, timeout: Duration) -> Result<ExitStatus, ()> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return Ok(status),
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(());
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => return Err(()),
+            }
+        }
+    }
+
+    fn run_write(program: &str, args: &[&str], payload: &[u8]) -> Result<(), ()> {
+        let mut child = Command::new(program)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| ())?;
+        {
+            let mut stdin = child.stdin.take().ok_or(())?;
+            if stdin.write_all(payload).is_err() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(());
+            }
+        }
+        let status = wait_with_timeout(child, COMMAND_TIMEOUT)?;
+        status.success().then_some(()).ok_or(())
+    }
+
+    fn run_read(program: &str, args: &[&str]) -> Result<Option<Zeroizing<String>>, ()> {
+        let mut child = Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| ())?;
+        let stdout = child.stdout.take().ok_or(())?;
+        let reader = thread::spawn(move || -> std::io::Result<Zeroizing<Vec<u8>>> {
+            let mut buffer = Zeroizing::new(Vec::new());
+            stdout
+                .take(MAX_CLIPBOARD_BYTES + 1)
+                .read_to_end(&mut *buffer)?;
+            Ok(buffer)
+        });
+        let status = wait_with_timeout(child, COMMAND_TIMEOUT)?;
+        let mut bytes = reader.join().map_err(|_| ())?.map_err(|_| ())?;
+        if !status.success() || bytes.len() as u64 > MAX_CLIPBOARD_BYTES {
+            return Ok(None);
+        }
+        match String::from_utf8(std::mem::take(&mut *bytes)) {
+            Ok(text) => Ok(Some(Zeroizing::new(text))),
+            Err(error) => {
+                let _zeroize = Zeroizing::new(error.into_bytes());
+                Ok(None)
+            }
+        }
+    }
+
+    fn command_present(program: &str, arg: &str) -> bool {
+        let Ok(child) = Command::new(program)
+            .arg(arg)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return false;
+        };
+        wait_with_timeout(child, COMMAND_TIMEOUT)
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+
+    impl SystemClipboard for Tool {
+        fn write(&self, text: &str) -> Result<(), ()> {
+            match self {
+                Self::Wayland => run_write("wl-copy", &[], text.as_bytes()),
+                Self::Xclip => {
+                    run_write("xclip", &["-selection", "clipboard", "-in"], text.as_bytes())
+                }
+                Self::Xsel => run_write("xsel", &["--clipboard", "--input"], text.as_bytes()),
+            }
+        }
+
+        fn read(&self) -> Result<Option<Zeroizing<String>>, ()> {
+            match self {
+                Self::Wayland => run_read("wl-paste", &["--no-newline"]),
+                Self::Xclip => run_read("xclip", &["-selection", "clipboard", "-out"]),
+                Self::Xsel => run_read("xsel", &["--clipboard", "--output"]),
+            }
+        }
+
+        fn clear(&self) -> Result<(), ()> {
+            match self {
+                Self::Wayland => {
+                    let child = Command::new("wl-copy")
+                        .arg("--clear")
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                        .map_err(|_| ())?;
+                    wait_with_timeout(child, COMMAND_TIMEOUT)?
+                        .success()
+                        .then_some(())
+                        .ok_or(())
+                }
+                Self::Xclip => run_write("xclip", &["-selection", "clipboard", "-in"], b""),
+                Self::Xsel => {
+                    let child = Command::new("xsel")
+                        .args(["--clipboard", "--clear"])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                        .map_err(|_| ())?;
+                    wait_with_timeout(child, COMMAND_TIMEOUT)?
+                        .success()
+                        .then_some(())
+                        .ok_or(())
+                }
+            }
+        }
+    }
+
+    pub(super) struct Item(GuardedItem<Tool>);
+
     impl Item {
         pub(super) fn copy(password: Zeroizing<String>, _: Option<isize>) -> Result<Self, ()> {
-            Ok(Self(password))
+            let has_wayland =
+                std::env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty());
+            let has_x11 = std::env::var_os("DISPLAY").is_some_and(|value| !value.is_empty());
+            let mut candidates = Vec::with_capacity(3);
+            if has_wayland && command_present("wl-paste", "--version") {
+                candidates.push(Tool::Wayland);
+            }
+            if has_x11 {
+                candidates.push(Tool::Xclip);
+                candidates.push(Tool::Xsel);
+            }
+            for tool in candidates {
+                if let Ok(item) = GuardedItem::copy(tool, password.clone()) {
+                    return Ok(Self(item));
+                }
+            }
+            Err(())
         }
+
         pub(super) fn paste(&self) -> Option<String> {
-            Some(self.0.to_string())
+            self.0.paste()
         }
+
         pub(super) fn clear(&self) -> bool {
-            true
+            self.0.clear()
         }
     }
 }

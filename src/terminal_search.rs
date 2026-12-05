@@ -22,6 +22,7 @@ pub struct Search {
 }
 
 pub type Selection = ((u16, u16), (u16, u16));
+pub type HistoryRange = ((usize, u16), (usize, u16));
 
 impl Search {
     pub fn open(&mut self) {
@@ -44,7 +45,7 @@ impl Search {
         parser: &mut crate::terminal_queries::TerminalParser,
         size: (u16, u16),
         revision: u64,
-    ) -> Option<Selection> {
+    ) -> Option<HistoryRange> {
         self.open = true;
         let mut action = None;
         use crate::ui_widgets::{self, Icon, CONTROL};
@@ -155,7 +156,7 @@ impl Search {
         size: (u16, u16),
         revision: u64,
         step: i32,
-    ) -> Option<Selection> {
+    ) -> Option<HistoryRange> {
         if self.query.trim().is_empty() {
             return None;
         }
@@ -196,14 +197,8 @@ impl Search {
         let hit = self.found[index];
         let start = hit.row.saturating_sub(usize::from(size.0 / 2)).min(maximum);
         parser.screen_mut().set_scrollback(maximum - start);
-        let row = (hit.row - start) as u16;
-        Some((
-            (row, hit.first),
-            (
-                (hit.end_row - start).min(usize::from(size.0.saturating_sub(1))) as u16,
-                hit.last,
-            ),
-        ))
+        let base = parser.screen().history_position().saturating_sub(maximum);
+        Some(((base + hit.row, hit.first), (base + hit.end_row, hit.last)))
     }
 }
 

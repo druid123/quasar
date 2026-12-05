@@ -119,6 +119,78 @@ impl Default for Profile {
         }
     }
 }
+fn has_named_pipe_prefix_ci(device: &str) -> bool {
+    device.len() >= 9 && device[..9].eq_ignore_ascii_case(r"\\.\pipe\")
+}
+
+fn validated_named_pipe_name(device: &str) -> Option<&str> {
+    let name = device.strip_prefix(r"\\.\pipe\")?;
+    if name.trim().is_empty()
+        || name.starts_with('\\')
+        || name.ends_with('\\')
+        || name.contains("\\\\")
+        || name.contains('/')
+        || name.contains(':')
+        || name.chars().any(char::is_control)
+    {
+        return None;
+    }
+    if name
+        .split('\\')
+        .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+    {
+        return None;
+    }
+    Some(name)
+}
+
+fn is_valid_windows_com_device(device: &str) -> bool {
+    let rest = if device.len() >= 4 && device[..4].eq_ignore_ascii_case(r"\\.\") {
+        &device[4..]
+    } else {
+        device
+    };
+    if rest.len() < 4 || !rest[..3].eq_ignore_ascii_case("COM") {
+        return false;
+    }
+    let digits = &rest[3..];
+    !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && digits.parse::<u32>().is_ok_and(|n| n > 0)
+}
+
+fn is_valid_windows_serial_device(device: &str) -> bool {
+    is_valid_windows_com_device(device) || validated_named_pipe_name(device).is_some()
+}
+
+fn is_valid_unix_serial_device(device: &str) -> bool {
+    let Some(rest) = device.strip_prefix("/dev/") else {
+        return false;
+    };
+    if rest.is_empty()
+        || rest.starts_with('/')
+        || rest.ends_with('/')
+        || rest.contains("//")
+        || rest.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    !rest
+        .split('/')
+        .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+}
+
+fn is_valid_serial_device(device: &str) -> bool {
+    #[cfg(windows)]
+    {
+        is_valid_windows_serial_device(device)
+    }
+    #[cfg(not(windows))]
+    {
+        is_valid_unix_serial_device(device)
+    }
+}
+
 impl Profile {
     pub(crate) fn reconnect_copy(
         &self,
@@ -160,7 +232,7 @@ impl Profile {
         match self.protocol {
             Protocol::Telnet => crate::i18n::text("msg.964ecc0d532a5a9d"),
             Protocol::Tcp => crate::i18n::text("msg.4be0aed61e9d4ac8"),
-            Protocol::Serial if self.device.starts_with(r"\\.\pipe\") => {
+            Protocol::Serial if has_named_pipe_prefix_ci(&self.device) => {
                 crate::i18n::text("msg.855037ae3e2adfb3")
             }
             Protocol::Serial => crate::i18n::text("msg.14544c5075247fec"),
@@ -191,7 +263,11 @@ impl Profile {
                 }
             }
             Protocol::Serial => {
-                if self.device.is_empty() && !self.choose_device_on_start {
+                if self.device.is_empty() {
+                    if !self.choose_device_on_start {
+                        bail!(crate::i18n::text("msg.b7264da7709b7956"));
+                    }
+                } else if !is_valid_serial_device(&self.device) {
                     bail!(crate::i18n::text("msg.b7264da7709b7956"));
                 }
                 if self.baud == 0
@@ -205,8 +281,7 @@ impl Profile {
                 if !cfg!(windows) {
                     bail!(crate::i18n::text("msg.cd6025ddd0296188"));
                 }
-                if !self.device.strip_prefix(r"\\.\pipe\").is_some_and(|name|
-                    !name.trim().is_empty() && !name.chars().any(char::is_control)) {
+                if validated_named_pipe_name(&self.device).is_none() {
                     bail!(crate::i18n::text("msg.6b3d5ad182d324cd"));
                 }
             }
@@ -220,7 +295,7 @@ impl Profile {
             if profile.device.is_empty() {
                 bail!(crate::i18n::text("msg.b7264da7709b7956"));
             }
-            if profile.device.starts_with(r"\\.\pipe\") {
+            if has_named_pipe_prefix_ci(&profile.device) {
                 profile.protocol = Protocol::NamedPipe;
                 profile.validate()?;
             }
@@ -710,7 +785,11 @@ fn named_pipe(
     output: Output,
     stop: Arc<AtomicBool>,
 ) -> Result<()> {
+    use std::os::windows::io::AsRawHandle;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let pipe_name = validated_named_pipe_name(&profile.device)
+        .ok_or_else(|| anyhow::anyhow!(crate::i18n::text("msg.6b3d5ad182d324cd")))?;
+    let verbatim_path = format!(r"\\?\pipe\{pipe_name}");
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -718,8 +797,18 @@ fn named_pipe(
         let started = Instant::now();
         let pipe = loop {
             if stop.load(Ordering::Relaxed) { return Ok(()); }
-            match tokio::net::windows::named_pipe::ClientOptions::new().open(&profile.device) {
-                Ok(pipe) => break pipe,
+            match tokio::net::windows::named_pipe::ClientOptions::new().open(&verbatim_path) {
+                Ok(pipe) => {
+                    let file_type = unsafe {
+                        windows_sys::Win32::Storage::FileSystem::GetFileType(
+                            pipe.as_raw_handle(),
+                        )
+                    };
+                    if file_type != windows_sys::Win32::Storage::FileSystem::FILE_TYPE_PIPE {
+                        bail!(crate::i18n::text("msg.6b3d5ad182d324cd"));
+                    }
+                    break pipe;
+                }
                 Err(error) if error.raw_os_error() == Some(231) && started.elapsed() < Duration::from_secs(15) => tokio::time::sleep(Duration::from_millis(50)).await,
                 Err(error) => return Err(error.into()),
             }

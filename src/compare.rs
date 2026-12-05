@@ -571,14 +571,47 @@ fn files(left: &Path, right: &Path) -> Result<Report> {
     ))
 }
 
+fn open_nofollow_readonly(path: &Path) -> std::io::Result<File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000);
+    }
+    options.open(path)
+}
+
 fn regular_file(path: &Path) -> Result<File> {
     check_cancel()?;
-    let metadata = fs::symlink_metadata(path)
+    let file = match open_nofollow_readonly(path) {
+        Ok(file) => file,
+        Err(error) => {
+            #[cfg(unix)]
+            if error.raw_os_error() == Some(libc::ELOOP) {
+                bail!(crate::tr_format!("msg.20be99af7857489b", path.display()));
+            }
+            if fs::symlink_metadata(path)
+                .is_ok_and(|metadata| !metadata.is_file() || crate::sftp::local_link(&metadata))
+            {
+                bail!(crate::tr_format!("msg.20be99af7857489b", path.display()));
+            }
+            return Err(error)
+                .with_context(|| crate::tr_format!("msg.d46384f1b5917d1a", path.display()));
+        }
+    };
+    let metadata = file
+        .metadata()
         .with_context(|| crate::tr_format!("msg.d46384f1b5917d1a", path.display()))?;
     if !metadata.is_file() || crate::sftp::local_link(&metadata) {
         bail!(crate::tr_format!("msg.20be99af7857489b", path.display()));
     }
-    Ok(File::open(path)?)
+    Ok(file)
 }
 
 fn equal_bytes(left: File, right: File) -> Result<bool> {

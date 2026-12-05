@@ -382,7 +382,7 @@ impl Viewer {
 
     fn request(&mut self, path: PathBuf, target: Target) {
         if let Some(decoding) = &self.decoding {
-            if decoding.target == target && decoding.path != path {
+            if decoding.path != path || (target == Target::Full && decoding.target != Target::Full) {
                 decoding.cancel.store(true, Ordering::Release);
             }
         }
@@ -597,6 +597,9 @@ impl Viewer {
                 .is_some_and(|owner| !crate::ui_dialogs::owner_identity_live(ctx, owner))
         });
         if expired {
+            if let Some(decoding) = &self.decoding {
+                decoding.cancel.store(true, Ordering::Release);
+            }
             self.decoding = None;
             return;
         }
@@ -664,6 +667,8 @@ impl Viewer {
         self.requested = None;
         self.pending_browse = None;
         self.browser = None;
+        self.picture = None;
+        self.full_path = None;
         self.preview = None;
         self.preview_failed = None;
         self.address_invalid = false;
@@ -684,19 +689,6 @@ impl Viewer {
             if let Some(browser) = &mut self.browser {
                 browser.selected = selected;
             }
-        }
-        let dropped = ctx.input(|input| {
-            input
-                .raw
-                .dropped_files
-                .iter()
-                .find_map(|file| file.path.clone())
-        });
-        if let Some(path) = dropped {
-            self.pending_browse = path
-                .parent()
-                .map(|parent| (parent.to_path_buf(), Some(path.clone())));
-            self.show_full(path);
         }
         self.sync_preview();
         self.start_pending(ctx);
@@ -722,6 +714,21 @@ impl Viewer {
         }
         window.default_size([980.0, 640.0]).show(ctx, |ui| {
             
+            let dropped = ui.input(|input| {
+                input
+                    .raw
+                    .dropped_files
+                    .iter()
+                    .find_map(|file| file.path.clone())
+            });
+            if let Some(path) = dropped {
+                self.pending_browse = path
+                    .parent()
+                    .map(|parent| (parent.to_path_buf(), Some(path.clone())));
+                self.show_full(path);
+                self.start_pending(ctx);
+                ui.ctx().request_repaint();
+            }
             if self.stage == Stage::Full {
                 self.full_ui(ui, ctx);
             } else {

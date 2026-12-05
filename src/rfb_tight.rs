@@ -100,13 +100,9 @@ impl Decoder {
             ensure!(self.allow_jpeg, super::RfbText("msg.27b3cc063b07a3d5"));
             return jpeg(input, frame, rect);
         }
-        ensure!(method <= 2, super::RfbFailure::TightMethod(method));
-        let filter = match method {
-            0 => byte(input)?,
-            1 => 1,
-            2 => 2,
-            _ => unreachable!(),
-        };
+        ensure!(method <= 7, super::RfbFailure::TightMethod(method));
+        let stream_id = (method & 3) as usize;
+        let filter = if method & 4 != 0 { byte(input)? } else { 0 };
         ensure!(filter <= 2, super::RfbFailure::TightFilter(filter));
         let mut palette = Vec::new();
         if filter == 1 {
@@ -131,7 +127,7 @@ impl Decoder {
             input.read_exact(&mut data)?;
             data
         } else {
-            inflate(input, &mut self.streams[(method & 3) as usize], expected)?
+            inflate(input, &mut self.streams[stream_id], expected)?
         };
         match filter {
             0 => {

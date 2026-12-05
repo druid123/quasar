@@ -47,34 +47,14 @@ impl TransferProfile for crate::session::Session {
     profile_identity!(host, user);
 
     fn strip_local_credentials(&mut self) {
-        self.key.clear();
-        self.certificate.clear();
-        self.vault_certificate = None;
-        self.shortcut_id = None;
-        self.startup_macro = None;
-        self.remote_command.clear();
-        self.remote_command_pty = false;
-        self.keep_remote_shell = false;
-        self.options.log_path.clear();
-        if let Some(proxy) = &mut self.file_proxy {
-            proxy.ssh_key.clear();
-            proxy.program.clear();
-            proxy.arguments.clear();
-            proxy.ssh_command.clear();
-            proxy.telnet_command.clear();
-            if matches!(
-                proxy.kind,
-                crate::ssh_proxy::Kind::LocalCommand
-                    | crate::ssh_proxy::Kind::SshCommand
-                    | crate::ssh_proxy::Kind::Telnet
-            ) {
-                self.file_proxy = None;
-                self.terminal_proxy = false;
-            }
-        }
+        crate::session_catalog::sanitize_profile(self);
     }
 
     fn validate_import(&self) -> Result<()> {
+        crate::session_catalog::validate_host_endpoint(&self.host)?;
+        crate::session_catalog::validate_user(&self.user)?;
+        crate::session_catalog::validate_jump(&self.jump)?;
+        crate::session_catalog::validate_key(&self.key)?;
         self.validate_endpoint()?;
         self.validate_file_proxy()?;
         self.validate_command()

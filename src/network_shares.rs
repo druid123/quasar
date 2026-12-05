@@ -84,23 +84,44 @@ impl Default for Profile {
     }
 }
 impl Profile {
+    fn canonical_host(&self) -> Option<&str> {
+        if self.host.is_empty()
+            || self
+                .host
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+        {
+            return None;
+        }
+        let inner = if let Some(rest) = self.host.strip_prefix('[') {
+            let inner = rest.strip_suffix(']')?;
+            inner.parse::<std::net::Ipv6Addr>().ok()?;
+            return Some(inner);
+        } else if self.host.contains('[') || self.host.contains(']') {
+            return None;
+        } else {
+            self.host.as_str()
+        };
+        if inner.parse::<std::net::Ipv6Addr>().is_ok() {
+            return Some(inner);
+        }
+        if !inner.starts_with('-')
+            && inner != "."
+            && inner != ".."
+            && !inner.chars().any(|c| "\\/:@<>\"|?*".contains(c))
+        {
+            Some(inner)
+        } else {
+            None
+        }
+    }
     pub(crate) fn validate(&self) -> Result<()> {
         ensure!(
             !self.name.trim().is_empty(),
             ShareText("msg.be6e502c9ef15a0d")
         );
-        let trimmed_host = self.host.trim().trim_matches(['[', ']']);
-        let is_ipv6 = trimmed_host.parse::<std::net::Ipv6Addr>().is_ok();
         ensure!(
-            !self.host.is_empty()
-                && !self.host.starts_with('-')
-                && self.host != "."
-                && self.host != ".."
-                && (is_ipv6
-                    || !self
-                        .host
-                        .chars()
-                        .any(|c| c.is_whitespace() || c.is_control() || "\\/:@<>\"|?*".contains(c))),
+            self.canonical_host().is_some(),
             ShareText("msg.552a7333152a4482")
         );
         let parts = self
@@ -167,12 +188,25 @@ impl Profile {
         }
     }
     fn smb_host(&self) -> String {
-        let trimmed = self.host.trim().trim_matches(['[', ']']);
-        if trimmed.parse::<std::net::Ipv6Addr>().is_ok() {
-            format!("{}.ipv6-literal.net", trimmed.replace(':', "-"))
+        let host = self
+            .canonical_host()
+            .unwrap_or_else(|| self.host.trim().trim_matches(['[', ']']));
+        if host.parse::<std::net::Ipv6Addr>().is_ok() {
+            format!("{}.ipv6-literal.net", host.replace(':', "-"))
         } else {
-            self.host.clone()
+            host.to_owned()
         }
+    }
+    fn nfs_target(&self) -> String {
+        let host = self
+            .canonical_host()
+            .unwrap_or_else(|| self.host.trim().trim_matches(['[', ']']));
+        let nfs_host = if host.contains(':') {
+            format!("[{host}]")
+        } else {
+            host.to_owned()
+        };
+        format!("{nfs_host}:{}", self.share)
     }
     fn unc(&self) -> String {
         format!(
@@ -215,15 +249,7 @@ impl Profile {
         if self.anonymous {
             args.extend(["-o".into(), "anon".into()]);
         }
-        let nfs_host = {
-            let trimmed = self.host.trim().trim_matches(['[', ']']);
-            if trimmed.contains(':') {
-                format!("[{trimmed}]")
-            } else {
-                trimmed.to_owned()
-            }
-        };
-        args.extend([format!("{nfs_host}:{}", self.share), format!("{drive}:")]);
+        args.extend([self.nfs_target(), format!("{drive}:")]);
         Ok(args)
     }
 }

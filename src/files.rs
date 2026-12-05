@@ -193,6 +193,7 @@ struct RemoteEditor {
     path: String,
     text: String,
     original: String,
+    pending_saved_text: Option<String>,
     saving: Option<u64>,
     just_saved: bool,
     saved_at: Option<f64>,
@@ -995,7 +996,7 @@ impl Manager {
                 &mut self.editor.text,
                 &self.editor.path,
                 document_id,
-                !busy && !read_only,
+                !busy && !read_only && !self.editor.confirm_save && !self.editor.admin,
                 &mut self.editor.tools,
             );
             if !read_only
@@ -1120,9 +1121,10 @@ impl Manager {
                 self.editor.admin = false;
                 if admin && !confirmed { self.editor.password.zeroize(); }
                 if confirmed {
+                    let saved_snapshot = self.editor.text.clone();
                     let operation = Operation::WriteText {
                         path: self.editor.path.clone(),
-                        text: self.editor.text.clone(),
+                        text: saved_snapshot.clone(),
                         original: self.editor.original.clone(),
                         password: (!self.editor.password.is_empty())
                             .then(|| {
@@ -1130,6 +1132,7 @@ impl Manager {
                                 (if account.is_empty() { "root" } else { account }.to_owned(), self.editor.password.clone())
                             }),
                     };
+                    self.editor.pending_saved_text = Some(saved_snapshot);
                     self.editor.saving = self.queue(
                         operation,
                         crate::i18n::text("msg.69024748c0a9f52b").into(),
@@ -1407,8 +1410,10 @@ impl Manager {
         job.finished = false;
         job.succeeded = false;
         job.item = None;
+        job.completed_bytes = 0;
         job.done = 0;
         job.total = 0;
+        job.transfer_total = None;
         job.cancel = cancel;
         true
     }
@@ -1752,12 +1757,17 @@ impl Manager {
                     self.editor.path = path;
                     self.editor.text = text.clone();
                     self.editor.original = text;
+                    self.editor.pending_saved_text = None;
                     self.editor.visible = true;
                 }
                 Event::TextSaved(path) => {
                     self.error.clear();
                     if self.editor.path == path {
-                        self.editor.original.clone_from(&self.editor.text);
+                        if let Some(saved_text) = self.editor.pending_saved_text.take() {
+                            self.editor.original = saved_text;
+                        } else {
+                            self.editor.original.clone_from(&self.editor.text);
+                        }
                         self.editor.admin = false;
                         self.editor.just_saved = true;
                     }

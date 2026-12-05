@@ -26,6 +26,10 @@ mod platform {
         restart: u32,
         modal: bool,
         language: crate::i18n::Language,
+        
+    }
+    fn is_taskbar_restart_message(restart: u32, message: u32) -> bool {
+        restart != 0 && message == restart
     }
     fn data(hwnd: HWND, icon: HICON) -> NOTIFYICONDATAW {
         let mut data: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
@@ -58,7 +62,8 @@ mod platform {
         let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State;
         if !state.is_null() {
             let icon = (*state).icon;
-            if message == (*state).restart {
+            if is_taskbar_restart_message((*state).restart, message) {
+                
                 add(hwnd, icon);
                 return 0;
             }
@@ -180,6 +185,7 @@ mod platform {
                     restart: RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
                     modal: false,
                     language: crate::i18n::language(),
+                    
                 });
                 let hwnd = CreateWindowExW(
                     WS_EX_TOOLWINDOW,
@@ -236,11 +242,12 @@ mod platform {
     pub struct Tray;
     impl Tray {
         pub fn new(_: &eframe::egui::Context) -> anyhow::Result<Self> {
-            Ok(Self)
+            anyhow::bail!("system tray is not supported on this platform")
         }
         pub fn poll(&mut self, _: bool) -> Vec<Action> {
             Vec::new()
         }
     }
+    
 }
 pub use platform::Tray;

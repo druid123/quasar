@@ -167,15 +167,17 @@ impl Route {
         Ok(())
     }
     fn bypasses(&self, host: &str) -> bool {
+        let host = host.trim().trim_matches(['[', ']']);
         self.bypass
             .split([',', ';', '\n'])
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .any(|s| {
-                s == "*"
-                    || host.eq_ignore_ascii_case(s.trim_start_matches('.'))
-                    || (s.starts_with('.')
-                        && host.to_ascii_lowercase().ends_with(&s.to_ascii_lowercase()))
+                let entry = s.trim_matches(['[', ']']);
+                entry == "*"
+                    || host.eq_ignore_ascii_case(entry.trim_start_matches('.'))
+                    || (entry.starts_with('.')
+                        && host.to_ascii_lowercase().ends_with(&entry.to_ascii_lowercase()))
             })
     }
     fn url(&self) -> Result<url::Url> {
@@ -1033,6 +1035,119 @@ pub fn ssh_option(
     let s = read_state();
     ssh_option_for(&s, command, host, port, jump)
 }
+#[derive(Serialize, Deserialize)]
+struct StdioProxyPayload {
+    route: Route,
+    password: String,
+    hops: Vec<(String, u16, String)>,
+    target: (String, u16),
+}
+
+fn random_hex_token(byte_len: usize) -> Zeroizing<String> {
+    use rand_core::RngCore;
+    let mut bytes = Zeroizing::new(vec![0u8; byte_len]);
+    rand_core::OsRng.fill_bytes(&mut bytes);
+    let mut hex = Zeroizing::new(String::with_capacity(byte_len * 2));
+    for byte in bytes.iter() {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+pub(crate) fn write_one_time_secret_file(prefix: &str, payload: &[u8]) -> Result<std::path::PathBuf> {
+    let token = random_hex_token(16);
+    let path = std::env::temp_dir().join(format!("{prefix}-{}.tmp", token.as_str()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&path)?;
+    if let Err(error) = file.write_all(payload).and_then(|()| file.flush()) {
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+        return Err(error.into());
+    }
+    Ok(path)
+}
+
+pub(crate) fn read_and_delete_one_time_secret_file(
+    path: &std::path::Path,
+    max_bytes: usize,
+) -> Result<Zeroizing<Vec<u8>>> {
+    ensure!(
+        !path.as_os_str().is_empty(),
+        crate::i18n::text("msg.da6d3f6b3ea6e32c")
+    );
+    let meta = std::fs::symlink_metadata(path)?;
+    ensure!(
+        meta.file_type().is_file(),
+        crate::i18n::text("msg.57967f0106033496")
+    );
+    let read_result = (|| -> Result<Zeroizing<Vec<u8>>> {
+        let mut file = std::fs::File::open(path)?;
+        let mut buf = Zeroizing::new(Vec::new());
+        std::io::Read::by_ref(&mut file)
+            .take((max_bytes + 1) as u64)
+            .read_to_end(&mut buf)?;
+        ensure!(
+            buf.len() <= max_bytes,
+            crate::i18n::text("msg.57967f0106033496")
+        );
+        Ok(buf)
+    })();
+    let _ = std::fs::remove_file(path);
+    read_result
+}
+
+fn quote_proxy_command_arg_unix(value: &str) -> Result<String> {
+    ensure!(
+        !value.chars().any(char::is_control),
+        crate::i18n::text("msg.57967f0106033496")
+    );
+    let escaped = value.replace('%', "%%").replace('\'', "'\\''");
+    Ok(format!("'{escaped}'"))
+}
+
+fn quote_proxy_command_arg_windows(value: &str) -> Result<String> {
+    ensure!(
+        !value.contains(['"', '\r', '\n', '\0']),
+        crate::i18n::text("msg.57967f0106033496")
+    );
+    Ok(format!("\"{}\"", value.replace('%', "%%")))
+}
+
+pub(crate) fn quote_proxy_command_arg(value: &str) -> Result<String> {
+    #[cfg(windows)]
+    {
+        quote_proxy_command_arg_windows(value)
+    }
+    #[cfg(not(windows))]
+    {
+        quote_proxy_command_arg_unix(value)
+    }
+}
+
+fn format_ssh_destination(host: &str, port: u16) -> String {
+    let bare = host.trim().trim_matches(['[', ']']);
+    if bare.contains(':') {
+        format!("[{bare}]:{port}")
+    } else {
+        format!("{bare}:{port}")
+    }
+}
+
+fn format_network_proxy_command(exe: &str, payload_path: &str) -> Result<String> {
+    Ok(format!(
+        "ProxyCommand={} --network-proxy-stdio {}",
+        quote_proxy_command_arg(exe)?,
+        quote_proxy_command_arg(payload_path)?
+    ))
+}
+
 fn ssh_option_for(
     s: &Runtime,
     command: &mut portable_pty::CommandBuilder,
@@ -1056,14 +1171,11 @@ fn ssh_option_for(
         .into_iter()
         .map(|s| (s.host, s.port, s.user))
         .collect();
+    let target_host = host.trim().trim_matches(['[', ']']);
     let effective_host = hops
         .first()
         .map(|(h, _, _)| h.as_str())
-        .unwrap_or(host);
-    let effective_host = effective_host
-        .strip_prefix('[')
-        .and_then(|h| h.strip_suffix(']'))
-        .unwrap_or(effective_host);
+        .unwrap_or(target_host);
     if s.settings.connection.bypasses(effective_host) {
         return Ok(None);
     }
@@ -1072,51 +1184,76 @@ fn ssh_option_for(
     let exe = exe
         .to_str()
         .context(crate::i18n::text("msg.d6d940cd497eaa49"))?;
-    ensure!(
-        !exe.contains(['\"', '\r', '\n']),
-        crate::i18n::text("msg.57967f0106033496")
-    );
-    command.env(
-        "QZARTEC_PROXY_ROUTE",
-        serde_json::to_string(&s.settings.connection)?,
-    );
-    command.env("QZARTEC_PROXY_PASSWORD", s.passwords[0].as_str());
-    command.env("QZARTEC_PROXY_HOPS", serde_json::to_string(&hops)?);
-    command.env(
-        "QZARTEC_PROXY_TARGET",
-        serde_json::to_string(&(host, port))?,
-    );
-    Ok(Some(format!(
-        "ProxyCommand=\"{}\" --network-proxy-stdio",
-        exe.replace('%', "%%")
-    )))
+    command.env_remove("QZARTEC_PROXY_PASSWORD");
+    command.env_remove("QZARTEC_PROXY_ROUTE");
+    command.env_remove("QZARTEC_PROXY_HOPS");
+    command.env_remove("QZARTEC_PROXY_TARGET");
+    let payload = StdioProxyPayload {
+        route: s.settings.connection.clone(),
+        password: s.passwords[0].as_str().to_owned(),
+        hops,
+        target: (target_host.to_owned(), port),
+    };
+    let encoded = Zeroizing::new(serde_json::to_vec(&payload)?);
+    let payload_path = write_one_time_secret_file("qzartec-net-proxy", &encoded)?;
+    let payload_path_str = payload_path
+        .to_str()
+        .context(crate::i18n::text("msg.d6d940cd497eaa49"))?;
+    Ok(Some(format_network_proxy_command(exe, payload_path_str)?))
 }
 pub fn run_from_args() -> Result<()> {
     own_stdio_process_tree()?;
-    let (host, port): (String, u16) = serde_json::from_str(
-        &std::env::var("QZARTEC_PROXY_TARGET")
-            .context(crate::i18n::text("msg.da6d3f6b3ea6e32c"))?,
-    )?;
-    let route: Route = serde_json::from_str(
-        &std::env::var("QZARTEC_PROXY_ROUTE").context(crate::i18n::text("msg.a81e0cdef1f72f64"))?,
-    )?;
-    let mut hops: Vec<(String, u16, String)> =
-        serde_json::from_str(&std::env::var("QZARTEC_PROXY_HOPS").unwrap_or_else(|_| "[]".into()))?;
+    let (host, port, route, mut hops, password) = if let Some(payload_arg) =
+        std::env::args_os().nth(2)
+    {
+        let raw = read_and_delete_one_time_secret_file(
+            std::path::Path::new(&payload_arg),
+            64 * 1024,
+        )?;
+        let payload: StdioProxyPayload = serde_json::from_slice(&raw)?;
+        (
+            payload.target.0,
+            payload.target.1,
+            payload.route,
+            payload.hops,
+            Zeroizing::new(payload.password),
+        )
+    } else {
+        let (host, port): (String, u16) = serde_json::from_str(
+            &std::env::var("QZARTEC_PROXY_TARGET")
+                .context(crate::i18n::text("msg.da6d3f6b3ea6e32c"))?,
+        )?;
+        let route: Route = serde_json::from_str(
+            &std::env::var("QZARTEC_PROXY_ROUTE")
+                .context(crate::i18n::text("msg.a81e0cdef1f72f64"))?,
+        )?;
+        let hops: Vec<(String, u16, String)> = serde_json::from_str(
+            &std::env::var("QZARTEC_PROXY_HOPS").unwrap_or_else(|_| "[]".into()),
+        )?;
+        let password = Zeroizing::new(std::env::var("QZARTEC_PROXY_PASSWORD").unwrap_or_default());
+        std::env::remove_var("QZARTEC_PROXY_PASSWORD");
+        std::env::remove_var("QZARTEC_PROXY_ROUTE");
+        (host, port, route, hops, password)
+    };
+    let host = host.trim().trim_matches(['[', ']']).to_owned();
     ensure!(hops.len() <= 8, crate::i18n::text("msg.55b941e230c22682"));
     if let Some((gateway, gateway_port, user)) = hops.pop() {
-        let destination = if host.contains(':') {
-            format!("[{host}]:{port}")
-        } else {
-            format!("{host}:{port}")
-        };
+        let destination = format_ssh_destination(&host, port);
         let executable = std::env::current_exe()?;
         let executable = executable
             .to_str()
             .context(crate::i18n::text("msg.d6d940cd497eaa49"))?;
-        ensure!(
-            !executable.contains(['\"', '\r', '\n']),
-            crate::i18n::text("msg.57967f0106033496")
-        );
+        let next_payload = StdioProxyPayload {
+            route,
+            password: password.as_str().to_owned(),
+            hops,
+            target: (gateway.trim().trim_matches(['[', ']']).to_owned(), gateway_port),
+        };
+        let encoded = Zeroizing::new(serde_json::to_vec(&next_payload)?);
+        let next_file = write_one_time_secret_file("qzartec-net-proxy", &encoded)?;
+        let next_file_str = next_file
+            .to_str()
+            .context(crate::i18n::text("msg.d6d940cd497eaa49"))?;
         let mut command = std::process::Command::new("ssh");
         command
             .args([
@@ -1134,19 +1271,15 @@ pub fn run_from_args() -> Result<()> {
                 "ServerAliveCountMax=3",
                 "-o",
             ])
-            .arg(format!(
-                "ProxyCommand=\"{}\" --network-proxy-stdio",
-                executable.replace('%', "%%")
-            ))
+            .arg(format_network_proxy_command(executable, next_file_str)?)
             .arg("-o")
             .arg(format!("HostName={gateway}"))
             .arg("--")
             .arg(&gateway)
-            .env("QZARTEC_PROXY_HOPS", serde_json::to_string(&hops)?)
-            .env(
-                "QZARTEC_PROXY_TARGET",
-                serde_json::to_string(&(&gateway, gateway_port))?,
-            );
+            .env_remove("QZARTEC_PROXY_PASSWORD")
+            .env_remove("QZARTEC_PROXY_ROUTE")
+            .env_remove("QZARTEC_PROXY_HOPS")
+            .env_remove("QZARTEC_PROXY_TARGET");
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -1154,9 +1287,6 @@ pub fn run_from_args() -> Result<()> {
         }
         return crate::process_tree::run_stdio_child(command);
     }
-    let password = Zeroizing::new(std::env::var("QZARTEC_PROXY_PASSWORD").unwrap_or_default());
-    std::env::remove_var("QZARTEC_PROXY_PASSWORD");
-    std::env::remove_var("QZARTEC_PROXY_ROUTE");
     relay_stdio(connect_route(
         &route,
         &password,
@@ -1219,6 +1349,8 @@ pub fn own_stdio_process_tree() -> Result<()> {
 }
 pub struct HttpBridge {
     port: u16,
+    token: Zeroizing<String>,
+    expected_auth: Zeroizing<String>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     sockets: BridgeSockets,
 }
@@ -1237,10 +1369,17 @@ impl HttpBridge {
         if route.enabled {
             route.validate()?;
         }
+        use base64::Engine;
         use std::sync::{
             atomic::{AtomicBool, AtomicUsize, Ordering},
             Arc, Mutex,
         };
+        let token = random_hex_token(16);
+        let raw_credentials = Zeroizing::new(format!("quasar:{}", token.as_str()));
+        let expected_auth = Zeroizing::new(format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(raw_credentials.as_bytes())
+        ));
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
         listener.set_nonblocking(true)?;
@@ -1248,6 +1387,7 @@ impl HttpBridge {
         let sockets: BridgeSockets = Arc::new(Mutex::new(Default::default()));
         let listener_stop = stop.clone();
         let listener_sockets = sockets.clone();
+        let listener_auth = expected_auth.clone();
         let active = Arc::new(AtomicUsize::new(0));
         std::thread::Builder::new().name("proxy-http-listener".into()).spawn(move||{
             let mut next=0u64;
@@ -1257,13 +1397,13 @@ impl HttpBridge {
                         if !peer.ip().is_loopback() || active.load(Ordering::Acquire)>=32{continue}
                         next=next.wrapping_add(1);let id=next;
                         let sockets=listener_sockets.clone();let stop=listener_stop.clone();let count=active.clone();
-                        let route=route.clone();let password=password.clone();
+                        let route=route.clone();let password=password.clone();let auth=listener_auth.clone();
                         count.fetch_add(1,Ordering::AcqRel);
                         if let Ok(copy)=incoming.try_clone(){sockets.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id,vec![copy]);}
                         std::thread::spawn(move||{
-                            if let Err(error)=bridge_connection(&mut incoming,id,&sockets,&stop,&route,&password){
+                            if let Err(error)=bridge_connection(&mut incoming,id,&sockets,&stop,&route,&password,auth.as_str()){
                                 let response = if matches!(error.downcast_ref::<ProxyResponse>(),Some(ProxyResponse::Http(407) | ProxyResponse::Socks(1))) {
-                                    b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice()
+                                    b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"QUASAR\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice()
                                 } else { b"HTTP/1.1 502 Proxy connection failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice() };
                                 let _=incoming.write_all(response);
                             }
@@ -1278,6 +1418,8 @@ impl HttpBridge {
         })?;
         Ok(Self {
             port,
+            token,
+            expected_auth,
             stop,
             sockets,
         })
@@ -1285,8 +1427,11 @@ impl HttpBridge {
     pub fn port(&self) -> u16 {
         self.port
     }
+    pub fn auth_header(&self) -> String {
+        self.expected_auth.as_str().to_owned()
+    }
     pub fn url(&self) -> String {
-        format!("http://127.0.0.1:{}", self.port)
+        format!("http://quasar:{}@127.0.0.1:{}", self.token.as_str(), self.port)
     }
 }
 fn bridge_connection(
@@ -1296,6 +1441,7 @@ fn bridge_connection(
     stop: &std::sync::atomic::AtomicBool,
     route: &Route,
     password: &str,
+    expected_auth: &str,
 ) -> Result<()> {
     use std::sync::atomic::Ordering;
     incoming.set_write_timeout(Some(Duration::from_secs(5)))?;
@@ -1326,6 +1472,17 @@ fn bridge_connection(
         req.parse(&header)?.is_complete(),
         crate::i18n::text("msg.32a4605106f023f6")
     );
+    {
+        use subtle::ConstantTimeEq;
+        let authorized = req
+            .headers
+            .iter()
+            .find(|h| h.name.eq_ignore_ascii_case("proxy-authorization"))
+            .is_some_and(|h| bool::from(h.value.trim_ascii().ct_eq(expected_auth.as_bytes())));
+        if !authorized {
+            return Err(anyhow::Error::new(ProxyResponse::Http(407)));
+        }
+    }
     let method = req
         .method
         .context(crate::i18n::text("msg.e8427a1bd4728297"))?;
@@ -1440,6 +1597,8 @@ pub fn connect_gateway(host: &str, port: u16, timeout: Duration) -> Result<TcpSt
         direct(host, port, timeout)
     }
 }
+
+
 
 
 

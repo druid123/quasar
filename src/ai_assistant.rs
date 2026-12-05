@@ -60,8 +60,28 @@ fn endpoint(tab: &Terminal) -> Option<String> {
         _ => None,
     }
 }
-fn send_grant_key(binding: &str, endpoint: &str) -> String {
-    format!("{binding}\u{1f}{endpoint}")
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum SendScope {
+    ChatOnly,
+    Terminal,
+}
+impl SendScope {
+    fn from_chat_only(chat_only: bool) -> Self {
+        if chat_only {
+            Self::ChatOnly
+        } else {
+            Self::Terminal
+        }
+    }
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ChatOnly => "chat-only",
+            Self::Terminal => "terminal",
+        }
+    }
+}
+fn send_grant_key(binding: &str, endpoint: &str, scope: SendScope) -> String {
+    format!("{binding}\u{1f}{endpoint}\u{1f}{}", scope.as_str())
 }
 fn endpoint_label(identity: &str) -> String {
     ai_security::redact_text(identity.split('\u{1f}').next().unwrap_or(identity))
@@ -351,7 +371,7 @@ struct Session {
     history_cursor: Option<usize>,
     focus_chat_input: bool,
     history_draft: Zeroizing<String>,
-    send_consent: Option<String>,
+    send_consent: Option<(String, SendScope)>,
     job: Option<ai_provider::Job>,
     auto: Option<AutoRequest>,
     usage: SessionUsage,
@@ -478,6 +498,10 @@ impl Session {
                 self.history_draft.zeroize();
             }
         }
+    }
+
+    fn send_scope(&self) -> SendScope {
+        SendScope::from_chat_only(self.chat_only)
     }
 
     fn can_chat(&self) -> bool {
@@ -647,6 +671,7 @@ struct Activation {
     remember: bool,
     epoch: u64,
     binding: String,
+    scope: SendScope,
 }
 #[derive(Clone)]
 struct Proposal {
@@ -1086,17 +1111,24 @@ impl Manager {
         }
         let _ = crate::storage::save("ai-chats.json", &self.persisted_chats);
     }
+    fn revoke_endpoint_send_grants(&mut self, endpoint: &str) {
+        let needle = format!("\u{1f}{endpoint}\u{1f}");
+        self.send_grants.retain(|key| !key.contains(&needle));
+    }
     pub fn disable(&mut self, id: u64) {
         self.persist_session_chat(id);
         self.pending_executions
             .retain(|pending| pending.proposal.id != id);
         if let Some(mut session) = self.sessions.remove(&id) {
+            let endpoint = session.endpoint.clone();
             session.cancel_attempts();
             session.request_authority.revoke();
+            self.revoke_endpoint_send_grants(&endpoint);
         }
         self.proposals.retain(|proposal| proposal.id != id);
         if self.sessions.is_empty() {
             self.auto_cache.clear();
+            self.send_grants.clear();
             if let Some(selection) = &mut self.config.selected_connection {
                 selection.clear_environment_binding();
             }
@@ -1172,8 +1204,13 @@ impl Manager {
         for id in ids {
             self.persist_session_chat(id);
         }
+        for session in self.sessions.values_mut() {
+            session.cancel_attempts();
+            session.request_authority.revoke();
+        }
         self.pending_executions.clear();
         self.auto_cache.clear();
+        self.send_grants.clear();
         if let Some(selection) = &mut self.config.selected_connection {
             selection.clear_environment_binding();
         }
@@ -1181,7 +1218,10 @@ impl Manager {
             selection.clear_environment_binding();
         }
         self.auth_ui.reset();
+        self.operations_ui.reset();
+        self.catalog_ui.reset();
         self.request_authority.set_enabled(false);
+        self.request_authority.revoke();
         self.sessions.clear();
         self.proposals.clear();
         self.remember_terminal = false;
@@ -2014,8 +2054,14 @@ impl Manager {
         }
         if start_chat_only {
             self.cancel_chain(id);
-            if let Some(session) = self.sessions.get_mut(&id) {
+            let endpoint = if let Some(session) = self.sessions.get_mut(&id) {
                 session.change_conversation_mode(true);
+                Some(session.endpoint.clone())
+            } else {
+                None
+            };
+            if let Some(endpoint) = endpoint {
+                self.revoke_endpoint_send_grants(&endpoint);
             }
             self.persist_session_chat(id);
             return;
@@ -2283,11 +2329,19 @@ impl Manager {
             .as_ref()
             .is_some_and(|auto| auto.route.is_some());
         let reformat = current.reply_reformat == ReplyReformat::AwaitingConsent;
+        let required_scope = current.send_scope();
         let session_approved = binding.as_ref().is_some_and(|binding| {
-            current.send_consent.as_ref() == Some(binding)
-                || self
-                    .send_grants
-                    .contains(&send_grant_key(binding, &current.endpoint))
+            current
+                .send_consent
+                .as_ref()
+                .is_some_and(|(consent_binding, scope)| {
+                    consent_binding == binding && *scope == required_scope
+                })
+                || self.send_grants.contains(&send_grant_key(
+                    binding,
+                    &current.endpoint,
+                    required_scope,
+                ))
         });
         let limits = crate::ai_task_budget::Limits::from_config(&self.config);
         if !current.network_ticket && (!session_approved || model_approval || reformat) {
@@ -2649,6 +2703,7 @@ impl Manager {
         let mut routed = Vec::new();
         let mut followups = Vec::new();
         let mut interrupted = Vec::new();
+        let mut recovered_endpoints = Vec::new();
         let known_key = if self.sessions.is_empty() {
             None
         } else {
@@ -2711,9 +2766,13 @@ impl Manager {
                         if session.guard.recover_terminal(&screen, session.shell_ready) {
                             session.blocked = false;
                             session.chat_only = false;
+                            session.send_consent = None;
+                            session.network_ticket = false;
+                            session.awaiting_network = false;
                             session.check_terminal_recovery = false;
                             session.last_screen_revision = None;
                             session.error.clear();
+                            recovered_endpoints.push(session.endpoint.clone());
                             interrupted.push(id);
                         } else {
                             session.error = SessionError::Phrase("msg.cbcd65eb8526e0f7");
@@ -2836,6 +2895,9 @@ impl Manager {
                     }
                 }
             }
+        }
+        for endpoint in recovered_endpoints {
+            self.revoke_endpoint_send_grants(&endpoint);
         }
         self.proposals
             .retain(|proposal| !interrupted.contains(&proposal.id));
@@ -4138,6 +4200,7 @@ impl Manager {
             || !self.sessions.get(&pending.id).is_some_and(|session| {
                 session.epoch == pending.epoch
                     && session.endpoint == pending.endpoint
+                    && session.send_scope() == pending.scope
                     && session.enabled.load(Ordering::Acquire)
                     && session.can_chat()
             })
@@ -4170,7 +4233,7 @@ impl Manager {
             }
             Ok(()) => {
                 if !reformat {
-                    let key = send_grant_key(&pending.binding, &pending.endpoint);
+                    let key = send_grant_key(&pending.binding, &pending.endpoint, pending.scope);
                     if allow {
                         self.send_grants.insert(key);
                     } else {
@@ -4181,7 +4244,8 @@ impl Manager {
                     session.awaiting_network = false;
                     session.network_ticket = allow;
                     if !reformat {
-                        session.send_consent = allow.then(|| pending.binding.clone());
+                        session.send_consent =
+                            allow.then(|| (pending.binding.clone(), pending.scope));
                     }
                     if !allow {
                         session.auto = None;
@@ -4211,6 +4275,7 @@ impl Manager {
                         remember: false,
                         epoch: session.epoch,
                         binding,
+                        scope: session.send_scope(),
                     });
                 }
             }
@@ -4219,6 +4284,7 @@ impl Manager {
             !self.sessions.get(&pending.id).is_some_and(|s| {
                 s.epoch == pending.epoch
                     && s.endpoint == pending.endpoint
+                    && s.send_scope() == pending.scope
                     && s.enabled.load(Ordering::Acquire)
                     && s.can_chat()
             }) || !same_target(pending.id, &pending.endpoint, tabs)

@@ -1,5 +1,7 @@
 use quick_xml::{events::Event, Reader, Writer};
 
+const MAX_BYTES: usize = 4 * 1024 * 1024;
+
 #[derive(Debug)]
 pub struct FormatError {
     phrase: Option<&'static str>,
@@ -88,9 +90,12 @@ pub fn json(text: &str) -> Result<String, FormatError> {
             ch if ch.is_whitespace() => {}
             ch => output.push(ch),
         }
-        if output.len() > 4 * 1024 * 1024 {
+        if output.len() + 1 > MAX_BYTES {
             return Err(FormatError::phrase("msg.da56d978da51e262"));
         }
+    }
+    if output.len() + 1 > MAX_BYTES {
+        return Err(FormatError::phrase("msg.da56d978da51e262"));
     }
     output.push('\n');
     Ok(output)
@@ -100,47 +105,53 @@ pub fn xml(text: &str) -> Result<String, FormatError> {
     let mut reader = Reader::from_str(text);
     reader.config_mut().check_end_names = true;
     let mut events = Vec::new();
+    let mut xml_space_flags = Vec::new();
     let mut depth = 0usize;
     let mut roots = 0usize;
-    let mut stack: Vec<(usize, bool, bool, bool)> = Vec::new();
+    // (start_index, has_text, has_child_node, has_whitespace_text, preserve_space)
+    let mut stack: Vec<(usize, bool, bool, bool, bool)> = Vec::new();
     let mut protected = Vec::<std::ops::Range<usize>>::new();
     loop {
         let event = reader
             .read_event()
             .map_err(|error| FormatError::contextual("msg.0a9e404b37e1405b", error))?;
+        let mut event_xml_space = stack.last().is_some_and(|n| n.4);
         match &event {
             Event::DocType(_) => return Err(FormatError::phrase("msg.632d05673d7ff735")),
             Event::Start(start) | Event::Empty(start) => {
                 if depth == 0 {
                     roots += 1;
                 }
-                let mut preserve_space = stack.last().is_some_and(|n| n.3);
+                let mut preserve_space = event_xml_space;
                 if let Some(parent) = stack.last_mut() {
                     parent.2 = true;
                 }
                 for attribute in start.attributes() {
                     let attribute = attribute
                         .map_err(|error| FormatError::contextual("msg.dc31394841107007", error))?;
-                    if attribute.key.as_ref() == b"xml:space"
-                        && attribute.value.as_ref() == b"preserve"
-                    {
-                        preserve_space = true;
+                    if attribute.key.as_ref() == b"xml:space" {
+                        if attribute.value.as_ref() == b"preserve" {
+                            preserve_space = true;
+                        } else if attribute.value.as_ref() == b"default" {
+                            preserve_space = false;
+                        }
                     }
                 }
                 if matches!(event, Event::Start(_)) {
                     depth += 1;
-                    stack.push((events.len(), false, false, preserve_space));
+                    stack.push((events.len(), false, false, false, preserve_space));
                 }
             }
             Event::End(_) => {
                 depth = depth
                     .checked_sub(1)
                     .ok_or_else(|| FormatError::phrase("msg.e1934b3dcd2b2a69"))?;
-                let (start, has_text, has_element, preserve) = stack
+                let (start, has_text, has_child_node, has_whitespace_text, preserve) = stack
                     .pop()
                     .ok_or_else(|| FormatError::phrase("msg.e1934b3dcd2b2a69"))?;
-                if preserve || has_text && has_element {
-                    protected.push(start..events.len() + 1);
+                event_xml_space = preserve;
+                if (has_text && has_child_node) || (!has_child_node && has_whitespace_text) {
+                    protected.push((start + 1)..(events.len() + 1));
                 }
             }
             Event::Text(value) => {
@@ -152,6 +163,10 @@ pub fn xml(text: &str) -> Result<String, FormatError> {
                     if let Some(parent) = stack.last_mut() {
                         parent.1 = true;
                     }
+                } else if !value.is_empty() {
+                    if let Some(parent) = stack.last_mut() {
+                        parent.3 = true;
+                    }
                 }
             }
             Event::CData(_) | Event::GeneralRef(_) => {
@@ -159,10 +174,16 @@ pub fn xml(text: &str) -> Result<String, FormatError> {
                     parent.1 = true;
                 }
             }
+            Event::Comment(_) | Event::PI(_) => {
+                if let Some(parent) = stack.last_mut() {
+                    parent.2 = true;
+                }
+            }
             Event::Eof => break,
             _ => {}
         }
         events.push(event.into_owned());
+        xml_space_flags.push(event_xml_space);
     }
     if roots != 1 || depth != 0 {
         return Err(FormatError::phrase("msg.8046ce1dc94d1095"));
@@ -182,6 +203,7 @@ pub fn xml(text: &str) -> Result<String, FormatError> {
     let mut writer = Writer::new(Vec::new());
     depth = 0;
     let mut previous_was_text = false;
+    let mut previous_was_start = false;
     for (index, event) in events.into_iter().enumerate() {
         while protected
             .get(protected_index)
@@ -190,7 +212,8 @@ pub fn xml(text: &str) -> Result<String, FormatError> {
             protected_index += 1;
         }
         let protected_range = protected.get(protected_index);
-        let preserve = protected_range.is_some_and(|range| range.contains(&index));
+        let preserve =
+            xml_space_flags[index] || protected_range.is_some_and(|range| range.contains(&index));
         if !preserve && matches!(&event, Event::Text(t) if t.iter().all(u8::is_ascii_whitespace)) {
             continue;
         }
@@ -202,12 +225,8 @@ pub fn xml(text: &str) -> Result<String, FormatError> {
             Event::Text(_) | Event::CData(_) | Event::GeneralRef(_)
         );
         let end_after_text = matches!(&event, Event::End(_)) && previous_was_text;
-        let first_protected = protected_range.is_some_and(|range| range.start == index);
-        if (!preserve || first_protected)
-            && !is_text
-            && !end_after_text
-            && !writer.get_ref().is_empty()
-        {
+        let end_after_start = matches!(&event, Event::End(_)) && previous_was_start;
+        if !preserve && !is_text && !end_after_text && !end_after_start && !writer.get_ref().is_empty() {
             writer.get_mut().extend_from_slice(b"\n");
             writer
                 .get_mut()
@@ -216,13 +235,19 @@ pub fn xml(text: &str) -> Result<String, FormatError> {
         writer
             .write_event(event.borrow())
             .map_err(FormatError::external)?;
-        if writer.get_ref().len() > 4 * 1024 * 1024 {
+        if writer.get_ref().len() + 1 > MAX_BYTES {
             return Err(FormatError::phrase("msg.da56d978da51e262"));
         }
         if matches!(&event, Event::Start(_)) {
             depth += 1;
+            previous_was_start = true;
+        } else {
+            previous_was_start = false;
         }
         previous_was_text = is_text;
+    }
+    if writer.get_ref().len() + 1 > MAX_BYTES {
+        return Err(FormatError::phrase("msg.da56d978da51e262"));
     }
     Ok(String::from_utf8(writer.into_inner()).map_err(FormatError::external)? + "\n")
 }

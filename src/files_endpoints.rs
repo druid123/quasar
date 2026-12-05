@@ -225,6 +225,7 @@ pub(in crate::files) struct Commander {
     confirm_move: Option<(usize, Vec<Entry>)>,
     comparison: Option<Comparison>,
     compare_equal_next: bool,
+    clipboard: Option<FileClipboard>,
 }
 
 enum CommanderError {
@@ -404,6 +405,31 @@ impl Commander {
             confirm_move: None,
             comparison: None,
             compare_equal_next: false,
+            clipboard: None,
+        }
+    }
+    fn sync_clipboard_to_pane(&mut self, index: usize, parent: &mut Manager) -> Option<u64> {
+        let before = self.clipboard.as_ref().map(|clip| clip.epoch);
+        let clip = self.clipboard.clone();
+        let manager = self.panes[index].manager(parent);
+        manager.panels.clipboard = clip;
+        before
+    }
+    fn sync_clipboard_from_pane(
+        &mut self,
+        index: usize,
+        parent: &mut Manager,
+        before_epoch: Option<u64>,
+    ) {
+        let manager = self.panes[index].manager(parent);
+        if let Some(cleared) = manager.panels.cleared_clipboard_epoch.take() {
+            if self.clipboard.as_ref().is_some_and(|c| c.epoch == cleared) {
+                self.clipboard = None;
+            }
+        }
+        let after = manager.panels.clipboard.as_ref().map(|clip| clip.epoch);
+        if after != before_epoch {
+            self.clipboard = manager.panels.clipboard.clone();
         }
     }
     pub(in crate::files) fn enqueue_explorer_move(
@@ -783,6 +809,7 @@ impl Commander {
         let source_side = self.panes[self.active].side();
         let toolbar_source = self.active;
         let target_ready = self.panes[1 - self.active].ready(parent);
+        let toolbar_clip_before = self.sync_clipboard_to_pane(self.active, parent);
         let manager = self.panes[self.active].manager(parent);
         manager.panels.active = source_side;
         manager.external_target = target_ready;
@@ -791,6 +818,7 @@ impl Commander {
         let toolbar_action = manager.external_action.take();
         manager.external_target = false;
         manager.external_mode = false;
+        self.sync_clipboard_from_pane(self.active, parent, toolbar_clip_before);
         if ctx
             .data_mut(|d| d.remove_temp::<bool>(egui::Id::new("commander-compare-request")))
             .unwrap_or(false)
@@ -820,6 +848,7 @@ impl Commander {
                 column.push_id(("endpoint-pane", index), |ui| {
                     let side = self.panes[index].side();
                     let target_ready = self.panes[1 - index].ready(parent);
+                    let clip_before = self.sync_clipboard_to_pane(index, parent);
                     let manager = self.panes[index].manager(parent);
                     let zoom_key = if side == Side::Local {
                         "local".to_string()
@@ -888,6 +917,8 @@ impl Commander {
                     }
                     manager.external_target = false;
                     manager.external_mode = false;
+                    self.sync_clipboard_from_pane(index, parent, clip_before);
+                    let manager = self.panes[index].manager(parent);
                     crate::ui_widgets::error_notification(
                         ui,
                         &if manager.active_profile.is_some() {
@@ -1374,6 +1405,18 @@ impl Commander {
         for pane in &mut self.panes {
             if let Some(manager) = &mut pane.manager {
                 manager.poll();
+                manager.poll_local_work();
+                if let Some(cleared) = manager.panels.cleared_clipboard_epoch.take() {
+                    if self.clipboard.as_ref().is_some_and(|c| c.epoch == cleared) {
+                        self.clipboard = None;
+                    }
+                }
+            }
+        }
+        parent.poll_local_work();
+        if let Some(cleared) = parent.panels.cleared_clipboard_epoch.take() {
+            if self.clipboard.as_ref().is_some_and(|c| c.epoch == cleared) {
+                self.clipboard = None;
             }
         }
         let Some(mut transfer) = self.current.take().or_else(|| self.queue.pop_front()) else {
@@ -1574,16 +1617,22 @@ impl Commander {
         }
     }
     fn finish(&mut self, parent: &mut Manager, transfer: Transfer, result: Result<()>) {
+        let mut touched_local = false;
         for index in [transfer.source, transfer.target] {
             let side = self.panes[index].side();
             let manager = self.panes[index].manager(parent);
             if side == Side::Local {
+                touched_local = true;
                 manager.panels.local_tree.clear();
                 manager.local_list(manager.local_cwd.clone());
             } else if manager.connected {
                 manager.tree.clear();
                 manager.remote_list(manager.explorer_root.clone());
             }
+        }
+        if touched_local {
+            parent.panels.local_tree.clear();
+            parent.local_list(parent.local_cwd.clone());
         }
         match result {
             Ok(()) => {

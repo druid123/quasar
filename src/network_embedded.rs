@@ -28,6 +28,7 @@ struct Placement {
 struct Inner {
     placement: Arc<Mutex<Placement>>,
     events: mpsc::Receiver<Result<()>>,
+    closed: Option<mpsc::Receiver<()>>,
     parent: isize,
     url: String,
     ready: bool,
@@ -37,7 +38,11 @@ struct Inner {
 impl Drop for Inner {
     fn drop(&mut self) {
         if let Ok(mut placement) = self.placement.lock() {
+            placement.visible = false;
             placement.close = true;
+        }
+        if let Some(closed) = self.closed.take() {
+            let _ = closed.recv_timeout(std::time::Duration::from_millis(500));
         }
     }
 }
@@ -127,6 +132,9 @@ fn worker(
                 break;
             }
             if message.message == WM_QUIT {
+                let _ = view.set_visible(false);
+                drop(view);
+                drop(context);
                 return Ok(());
             }
             unsafe {
@@ -136,6 +144,7 @@ fn worker(
         }
         std::thread::sleep(std::time::Duration::from_millis(8));
     }
+    let _ = view.set_visible(false);
     drop(view);
     drop(context);
     Ok(())
@@ -230,10 +239,12 @@ impl View {
                 }));
                 let state = placement.clone();
                 let (send, events) = mpsc::channel();
+                let (closed_tx, closed_rx) = mpsc::channel();
                 let address = url.to_owned();
                 std::thread::Builder::new()
                     .name("network-webview-sta".into())
                     .spawn(move || {
+                        let _closed = closed_tx;
                         if let Err(error) = worker(parent, address, state, send.clone()) {
                             let _ = send.send(Err(error));
                         }
@@ -241,6 +252,7 @@ impl View {
                 self.inner = Some(Inner {
                     placement,
                     events,
+                    closed: Some(closed_rx),
                     parent,
                     url: url.into(),
                     ready: false,
@@ -248,10 +260,22 @@ impl View {
                 });
             }
             if let Some(inner) = &mut self.inner {
-                while let Ok(event) = inner.events.try_recv() {
-                    match event {
-                        Ok(()) => inner.ready = true,
-                        Err(error) => inner.error = Some(error.to_string()),
+                let mut disconnected = false;
+                loop {
+                    match inner.events.try_recv() {
+                        Ok(Ok(())) => inner.ready = true,
+                        Ok(Err(error)) => inner.error = Some(error.to_string()),
+                        Err(mpsc::TryRecvError::Empty) => break,
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            disconnected = true;
+                            break;
+                        }
+                    }
+                }
+                if disconnected {
+                    inner.ready = false;
+                    if inner.error.is_none() {
+                        inner.error = Some(crate::i18n::text("msg.bc60df712f641c95").to_owned());
                     }
                 }
                 ctx.data_mut(|d| d.insert_temp(marker, inner.ready));

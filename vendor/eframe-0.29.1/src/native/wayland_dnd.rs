@@ -3,16 +3,16 @@
 //! and outgoing file drags (`text/uri-list` and `x-special/gnome-copied-files`).
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io::{Read as _, Write as _},
-    os::fd::AsFd as _,
+    os::fd::{AsFd as _, AsRawFd as _},
     os::unix::net::UnixStream,
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc, Condvar, Mutex,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use wayland_backend::client::{Backend, ObjectId};
@@ -159,6 +159,95 @@ struct CompletedDrop {
     paths: Vec<PathBuf>,
 }
 
+const MAX_UNDETERMINED_OFFERS: usize = 32;
+
+struct UndeterminedOffers<K> {
+    entries: VecDeque<(K, Vec<String>)>,
+}
+
+impl<K: PartialEq> UndeterminedOffers<K> {
+    fn new() -> Self {
+        Self {
+            entries: VecDeque::new(),
+        }
+    }
+
+    fn insert(&mut self, key: K, mimes: Vec<String>) {
+        if let Some(pos) = self.entries.iter().position(|(existing, _)| existing == &key) {
+            self.entries.remove(pos);
+        }
+        while self.entries.len() >= MAX_UNDETERMINED_OFFERS {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((key, mimes));
+    }
+
+    fn get_mut(&mut self, key: &K) -> Option<&mut Vec<String>> {
+        self.entries
+            .iter_mut()
+            .find(|(existing, _)| existing == key)
+            .map(|(_, mimes)| mimes)
+    }
+
+    fn remove(&mut self, key: &K) -> Option<Vec<String>> {
+        let pos = self.entries.iter().position(|(existing, _)| existing == key)?;
+        self.entries.remove(pos).map(|(_, mimes)| mimes)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+#[allow(unsafe_code)]
+fn fd_is_readable(fd: std::os::fd::RawFd) -> bool {
+    #[repr(C)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+    const POLLIN: i16 = 0x0001;
+    extern "C" {
+        fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32;
+    }
+    let mut pfd = PollFd {
+        fd,
+        events: POLLIN,
+        revents: 0,
+    };
+    let rc = unsafe { poll(&mut pfd, 1, 0) };
+    rc > 0 && (pfd.revents & POLLIN) != 0
+}
+
+fn read_stream_with_deadline(
+    stream: &mut UnixStream,
+    max_bytes: usize,
+    total_timeout: Duration,
+) -> Vec<u8> {
+    let deadline = Instant::now() + total_timeout;
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 8192];
+    while raw.len() < max_bytes {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
+        let limit = buf.len().min(max_bytes - raw.len());
+        match stream.read(&mut buf[..limit]) {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&buf[..n]),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    raw
+}
+
 struct DndState {
     qh: Option<QueueHandle<Self>>,
     manager: Option<WlDataDeviceManager>,
@@ -169,7 +258,7 @@ struct DndState {
     pointer_surface: Option<WlSurface>,
     last_left_press: Option<(u32, WlSurface)>,
     latest_serial: u32,
-    undetermined_offers: HashMap<ObjectId, Vec<String>>,
+    undetermined_offers: UndeterminedOffers<ObjectId>,
     active_offer: Option<ActiveOffer>,
     selection_offer: Option<(WlDataOffer, Vec<String>)>,
     finishing_offers: HashMap<u64, WlDataOffer>,
@@ -196,7 +285,7 @@ impl DndState {
             pointer_surface: None,
             last_left_press: None,
             latest_serial: 0,
-            undetermined_offers: HashMap::new(),
+            undetermined_offers: UndeterminedOffers::new(),
             active_offer: None,
             selection_offer: None,
             finishing_offers: HashMap::new(),
@@ -340,19 +429,23 @@ impl Dnd {
 
     pub(super) fn get_clipboard_text(&mut self) -> Option<String> {
         let _ = self.connection.flush();
+        if let Some(guard) = self.queue.prepare_read() {
+            if fd_is_readable(guard.connection_fd().as_raw_fd()) {
+                let _ = guard.read();
+            }
+        }
         let _ = self.queue.dispatch_pending(&mut self.state);
         if self.state.clipboard_source.is_some() {
             return Some(self.state.clipboard_text.clone());
         }
         let (offer, mimes) = self.state.selection_offer.as_ref()?;
         let mime = choose_text_mime(mimes)?.to_owned();
-        let (read_stream, write_stream) = UnixStream::pair().ok()?;
+        let (mut read_stream, write_stream) = UnixStream::pair().ok()?;
         offer.receive(mime, write_stream.as_fd());
         drop(write_stream);
         let _ = self.connection.flush();
-        let _ = read_stream.set_read_timeout(Some(Duration::from_millis(500)));
-        let mut raw = Vec::new();
-        let _ = read_stream.take(16 * 1024 * 1024).read_to_end(&mut raw);
+        let raw =
+            read_stream_with_deadline(&mut read_stream, 16 * 1024 * 1024, Duration::from_millis(500));
         Some(String::from_utf8_lossy(&raw).into_owned())
     }
 
@@ -943,7 +1036,15 @@ fn percent_decode(input: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{choose_text_mime, is_text_mime};
+    use super::{
+        choose_text_mime, is_text_mime, read_stream_with_deadline, UndeterminedOffers,
+        MAX_UNDETERMINED_OFFERS,
+    };
+    use std::{
+        io::Write as _,
+        os::unix::net::UnixStream,
+        time::{Duration, Instant},
+    };
 
     #[test]
     fn text_mime_preference_handles_utf8_and_plain_variants() {
@@ -956,5 +1057,39 @@ mod tests {
         assert!(is_text_mime("UTF8_STRING"));
         assert!(is_text_mime("text/plain;charset=UTF-8"));
         assert!(!is_text_mime("text/uri-list"));
+    }
+
+    #[test]
+    fn undetermined_offers_is_bounded_on_repeated_data_offers() {
+        let mut offers = UndeterminedOffers::<u32>::new();
+        for id in 0..1000 {
+            offers.insert(id, vec![format!("mime-{id}")]);
+        }
+        assert_eq!(offers.len(), MAX_UNDETERMINED_OFFERS);
+        assert!(offers.remove(&0).is_none());
+        assert_eq!(offers.remove(&999), Some(vec!["mime-999".to_owned()]));
+    }
+
+    #[test]
+    fn read_stream_with_deadline_bounds_slow_sender() {
+        let (mut reader, mut writer) = UnixStream::pair().unwrap();
+        let sender = std::thread::spawn(move || {
+            for _ in 0..40 {
+                if writer.write_all(b"a").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        });
+        let started = Instant::now();
+        let data = read_stream_with_deadline(&mut reader, 1024, Duration::from_millis(150));
+        let elapsed = started.elapsed();
+        drop(reader);
+        let _ = sender.join();
+        assert!(!data.is_empty());
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "slow sender must not block past total deadline (took {elapsed:?})"
+        );
     }
 }

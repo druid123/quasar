@@ -16,13 +16,11 @@ fn css(value: &str) -> Result<()> {
             && !lower.contains("javascript:"),
         ProtocolPhrase("msg.6306c3e350c2d8a0")
     );
-    for declaration in lower.split(';') {
-        if let Some((property, _)) = declaration.rsplit_once(':') {
+    for declaration in lower.split([';', '}']) {
+        let body = declaration.rsplit('{').next().unwrap_or(declaration);
+        if let Some((property, _)) = body.split_once(':') {
             ensure!(
-                !matches!(
-                    property.rsplit('{').next().unwrap_or(property).trim(),
-                    "filter" | "mask" | "backdrop-filter"
-                ),
+                !matches!(property.trim(), "filter" | "mask" | "backdrop-filter"),
                 ProtocolPhrase("msg.b3d6a0e1156e9e2b")
             );
         }
@@ -131,7 +129,18 @@ pub fn render_svg(svg: Vec<u8>) -> Result<GeneratedImage> {
             );
         }
         if name == "style" {
-            css(node.text().unwrap_or(""))?;
+            let mut sheet = String::new();
+            for child in node.children() {
+                ensure!(child.is_text(), ProtocolPhrase("msg.6306c3e350c2d8a0"));
+                if let Some(chunk) = child.text() {
+                    ensure!(
+                        sheet.len().saturating_add(chunk.len()) <= 64 * 1024,
+                        ProtocolPhrase("msg.80b25d5e0466deab")
+                    );
+                    sheet.push_str(chunk);
+                }
+            }
+            css(&sheet)?;
         }
         if name == "use" {
             uses.push(node);

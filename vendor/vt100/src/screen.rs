@@ -747,6 +747,18 @@ impl Screen {
         self.grid().history_position()
     }
 
+    /// Returns whether origin mode (DECOM) is currently active on the current grid.
+    #[must_use]
+    pub fn origin_mode(&self) -> bool {
+        self.grid().origin_mode()
+    }
+
+    /// Returns the 0-based top row of the active scrolling region on the current grid.
+    #[must_use]
+    pub fn scroll_top(&self) -> u16 {
+        self.grid().scroll_top()
+    }
+
     pub(crate) fn grid(&self) -> &crate::grid::Grid {
         if self.mode(MODE_ALTERNATE_SCREEN) {
             &self.alternate_grid
@@ -901,20 +913,19 @@ impl Screen {
     fn wrap_widened_cell(&mut self, old_pos: crate::grid::Pos, new_pos: crate::grid::Pos) {
         if new_pos.col == 0 {
             let attrs = self.attrs;
-            let contents = self
+            let Some(contents) = self
                 .grid()
                 .drawing_cell(old_pos)
-                .unwrap()
-                .contents()
-                .to_string();
-            self.grid_mut()
-                .drawing_cell_mut(new_pos)
-                .unwrap()
-                .set_contents(&contents, attrs);
-            self.grid_mut()
-                .drawing_cell_mut(old_pos)
-                .unwrap()
-                .clear(attrs);
+                .map(|cell| cell.contents().to_string())
+            else {
+                return;
+            };
+            if let Some(cell) = self.grid_mut().drawing_cell_mut(new_pos) {
+                cell.set_contents(&contents, attrs);
+            }
+            if let Some(cell) = self.grid_mut().drawing_cell_mut(old_pos) {
+                cell.clear(attrs);
+            }
             self.grid_mut().col_inc(2);
         } else {
             self.grid_mut().col_inc(1);
@@ -933,65 +944,47 @@ impl Screen {
         let attrs = self.attrs;
 
         if base_pos.col > 0 {
-            let prev_cell = self
-                .grid_mut()
-                .drawing_cell_mut(crate::grid::Pos {
-                    row: base_pos.row,
-                    col: base_pos.col - 1,
-                })
-                // pos.row is assumed valid, and pos.col was just
-                // checked to be greater than 0.
-                .unwrap();
-            if prev_cell.is_wide() {
-                prev_cell.clear(*prev_cell.attrs());
+            if let Some(prev_cell) = self.grid_mut().drawing_cell_mut(crate::grid::Pos {
+                row: base_pos.row,
+                col: base_pos.col - 1,
+            }) {
+                if prev_cell.is_wide() {
+                    prev_cell.clear(*prev_cell.attrs());
+                }
             }
         }
 
         if cell_was_wide && !cell_is_wide {
-            let next_cell = self
-                .grid_mut()
-                .drawing_cell_mut(crate::grid::Pos {
-                    row: base_pos.row,
-                    col: base_pos.col + 1,
-                })
-                // base_pos.row is assumed valid, and this cell previously
-                // was wide, so there must have been a continuation cell
-                // after it.
-                .unwrap();
-            next_cell.set(' ', attrs);
+            if let Some(next_cell) = self.grid_mut().drawing_cell_mut(crate::grid::Pos {
+                row: base_pos.row,
+                col: base_pos.col + 1,
+            }) {
+                next_cell.set(' ', attrs);
+            }
         }
 
         if !cell_was_wide && cell_is_wide {
-            let next_cell = self
-                .grid_mut()
-                .drawing_cell_mut(crate::grid::Pos {
-                    row: base_pos.row,
-                    col: base_pos.col + 1,
-                })
-                // base_pos.row is assumed valid, and the cell at base_pos
-                // has become wide, so it must have a cell after it (if it
-                // didn't, we would have wrapped earlier when widening the
-                // cell).
-                .unwrap();
-            let next_cell_was_wide = next_cell.is_wide();
-            next_cell.clear(crate::attrs::Attrs::default());
-            next_cell.set_wide_continuation(true);
-            if next_cell_was_wide {
-                let next_next_cell = self
-                    .grid_mut()
-                    .drawing_cell_mut(crate::grid::Pos {
-                        row: base_pos.row,
-                        col: base_pos.col + 2,
-                    })
-                    // the cell at base_pos.col + 1 was previously wide, so
-                    // it must have had a continuation cell after it.
-                    .unwrap();
-                next_next_cell.clear(attrs);
-                if base_pos.col + 2 == size.cols() - 1 {
-                    self.grid_mut()
-                        .drawing_row_mut(base_pos.row)
-                        .unwrap()
-                        .wrap(false);
+            if let Some(next_cell) = self.grid_mut().drawing_cell_mut(crate::grid::Pos {
+                row: base_pos.row,
+                col: base_pos.col + 1,
+            }) {
+                let next_cell_was_wide = next_cell.is_wide();
+                next_cell.clear(crate::attrs::Attrs::default());
+                next_cell.set_wide_continuation(true);
+                if next_cell_was_wide {
+                    if let Some(next_next_cell) =
+                        self.grid_mut().drawing_cell_mut(crate::grid::Pos {
+                            row: base_pos.row,
+                            col: base_pos.col + 2,
+                        })
+                    {
+                        next_next_cell.clear(attrs);
+                        if base_pos.col + 2 == size.cols() - 1 {
+                            if let Some(row) = self.grid_mut().drawing_row_mut(base_pos.row) {
+                                row.wrap(false);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1096,18 +1089,29 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
             let cell_is_wide = screen.grid().drawing_cell(base_pos).unwrap().is_wide();
             if !cell_was_wide && cell_is_wide {
                 let on_row = Self::on_row(screen, &mut self.callbacks);
-                screen.grid_mut().col_wrap(1, false, on_row);
+                let scrolled = screen.grid_mut().col_wrap(1, false, on_row);
                 // col_wrap always leaves self.grid().pos() on a valid cell,
-                // so .drawing_cell(new_pos).unwrap() will always be valid.
+                // so .drawing_cell(new_pos) will always be valid.
                 let new_pos = screen.grid().pos();
-                screen.wrap_widened_cell(base_pos, new_pos);
                 if new_pos.col == 0 {
+                    if let Some(old_row) = base_pos.row.checked_sub(scrolled) {
+                        let shifted_old_pos = crate::grid::Pos {
+                            row: old_row,
+                            col: base_pos.col,
+                        };
+                        screen.wrap_widened_cell(shifted_old_pos, new_pos);
+                    }
                     base_pos = new_pos;
+                } else {
+                    screen.wrap_widened_cell(base_pos, new_pos);
                 }
             }
         }
 
-        let cell_is_wide = screen.grid().drawing_cell(base_pos).unwrap().is_wide();
+        let cell_is_wide = screen
+            .grid()
+            .drawing_cell(base_pos)
+            .is_some_and(crate::Cell::is_wide);
 
         screen.text_cleanup(base_pos, cell_was_wide, cell_is_wide);
     }

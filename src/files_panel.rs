@@ -591,12 +591,15 @@ impl Drop for Search {
         self.cancel.store(true, Ordering::Relaxed);
     }
 }
+static NEXT_CLIPBOARD_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 #[derive(Clone)]
-struct FileClipboard {
-    side: Side,
-    endpoint: String,
-    cut: bool,
-    items: Vec<Entry>,
+pub(super) struct FileClipboard {
+    pub(super) epoch: u64,
+    pub(super) side: Side,
+    pub(super) endpoint: String,
+    pub(super) cut: bool,
+    pub(super) items: Vec<Entry>,
 }
 
 #[derive(Default)]
@@ -620,7 +623,9 @@ pub(super) struct State {
     context: Option<egui::Context>,
     dialog: Option<Dialog>,
     dialog_owner: Option<egui::ViewportId>,
-    clipboard: Option<FileClipboard>,
+    pub(super) clipboard: Option<FileClipboard>,
+    pending_cut_clear: Option<(u64, Arc<AtomicBool>)>,
+    pub(super) cleared_clipboard_epoch: Option<u64>,
     search: Option<Search>,
     work: Option<mpsc::Receiver<Result<()>>>,
     queue: VecDeque<Box<dyn FnOnce() -> Result<()> + Send>>,
@@ -2606,8 +2611,32 @@ impl Manager {
             };
             if let Some(result) = result {
                 self.panels.work = None;
-                if let Err(error) = result {
-                    self.set_file_error_detail(FileError::LocalOperation(error));
+                match result {
+                    Ok(()) => {
+                        if let Some((epoch, done)) = self.panels.pending_cut_clear.as_ref() {
+                            if done.load(Ordering::Acquire) {
+                                let epoch = *epoch;
+                                self.panels.pending_cut_clear = None;
+                                if self
+                                    .panels
+                                    .clipboard
+                                    .as_ref()
+                                    .is_some_and(|clip| clip.epoch == epoch)
+                                {
+                                    self.panels.clipboard = None;
+                                    self.panels.cleared_clipboard_epoch = Some(epoch);
+                                }
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        if let Some((_, done)) = self.panels.pending_cut_clear.as_ref() {
+                            if !done.load(Ordering::Acquire) {
+                                self.panels.pending_cut_clear = None;
+                            }
+                        }
+                        self.set_file_error_detail(FileError::LocalOperation(error));
+                    }
                 }
                 self.refresh_local_in_place();
             }
@@ -3109,6 +3138,7 @@ impl Manager {
             Action::ClipboardCopy => {
                 if !selected.is_empty() {
                     self.panels.clipboard = Some(FileClipboard {
+                        epoch: NEXT_CLIPBOARD_EPOCH.fetch_add(1, Ordering::Relaxed),
                         side,
                         endpoint,
                         cut: false,
@@ -3119,6 +3149,7 @@ impl Manager {
             Action::ClipboardCut => {
                 if !selected.is_empty() {
                     self.panels.clipboard = Some(FileClipboard {
+                        epoch: NEXT_CLIPBOARD_EPOCH.fetch_add(1, Ordering::Relaxed),
                         side,
                         endpoint,
                         cut: true,
@@ -3138,7 +3169,7 @@ impl Manager {
                 }
                 if !clip.cut {
                     self.copy_items(clip.side, clip.items, side, root, &clip.endpoint);
-                } else {
+                } else if side == Side::Remote {
                     let mut moved_any = false;
                     for entry in clip.items {
                         let destination = match child(side, root, &entry.name) {
@@ -3151,40 +3182,61 @@ impl Manager {
                         if destination == entry.path {
                             continue;
                         }
-                        if side == Side::Remote {
-                            if entry.directory
-                                && (root == entry.path
-                                    || root.starts_with(&format!(
-                                        "{}/",
-                                        entry.path.trim_end_matches('/')
-                                    )))
-                            {
-                                continue;
-                            }
-                            self.queue(
-                                Operation::Rename {
-                                    from: entry.path,
-                                    to: destination,
-                                },
-                                crate::i18n::text("msg.194306e20807e8a7").into(),
-                                true,
-                            );
-                            moved_any = true;
-                        } else {
-                            let from = PathBuf::from(&entry.path);
-                            let to = PathBuf::from(&destination);
-                            if entry.directory && to.starts_with(&from) {
-                                continue;
-                            }
-                            self.local_job(move || {
-                                std::fs::rename(&from, &to)?;
-                                Ok(())
-                            });
-                            moved_any = true;
+                        if entry.directory
+                            && (root == entry.path
+                                || root.starts_with(&format!(
+                                    "{}/",
+                                    entry.path.trim_end_matches('/')
+                                )))
+                        {
+                            continue;
                         }
+                        self.queue(
+                            Operation::Rename {
+                                from: entry.path,
+                                to: destination,
+                            },
+                            crate::i18n::text("msg.194306e20807e8a7").into(),
+                            true,
+                        );
+                        moved_any = true;
                     }
                     if moved_any {
                         self.panels.clipboard = None;
+                        self.panels.cleared_clipboard_epoch = Some(clip.epoch);
+                    }
+                } else {
+                    let mut moves = Vec::new();
+                    for entry in clip.items {
+                        let destination = match child(side, root, &entry.name) {
+                            Ok(path) => path,
+                            Err(error) => {
+                                self.error = error.to_string();
+                                continue;
+                            }
+                        };
+                        if destination == entry.path {
+                            continue;
+                        }
+                        let from = PathBuf::from(&entry.path);
+                        let to = PathBuf::from(&destination);
+                        if entry.directory && to.starts_with(&from) {
+                            continue;
+                        }
+                        moves.push((from, to));
+                    }
+                    if !moves.is_empty() {
+                        let overwrite = self.transfer_options.overwrite;
+                        let done = Arc::new(AtomicBool::new(false));
+                        let done_flag = Arc::clone(&done);
+                        self.panels.pending_cut_clear = Some((clip.epoch, done));
+                        self.local_job(move || {
+                            for (from, to) in moves {
+                                move_local_entry(&from, &to, overwrite)?;
+                            }
+                            done_flag.store(true, Ordering::Release);
+                            Ok(())
+                        });
                     }
                 }
             }
@@ -3422,11 +3474,13 @@ impl Manager {
         let mut pending = VecDeque::new();
         for entry in &drag.items {
             let local = local_child(temporary.path(), &entry.name)?;
+            let mut options = self.transfer_options;
+            options.resume = false;
             let operation = Operation::Download {
                 remote: entry.path.clone(),
                 local: local.clone(),
                 directory: entry.directory,
-                options: self.transfer_options,
+                options,
                 protocol: self.file_protocol,
             };
             if paths.contains(&local) {
@@ -4178,10 +4232,7 @@ impl Manager {
                         } else {
                             let path = path.clone();
                             self.local_job(move || {
-                                if Path::new(&destination).exists() {
-                                    bail!(crate::i18n::text("msg.b4be0c8928aa4f2f"));
-                                }
-                                Ok(std::fs::rename(path, destination)?)
+                                rename_local_entry(Path::new(&path), Path::new(&destination))
                             });
                         }
                     }
@@ -4208,10 +4259,7 @@ impl Manager {
                             } else {
                                 let readonly = *readonly;
                                 self.local_job(move || {
-                                    let mut permissions =
-                                        std::fs::metadata(&entry.path)?.permissions();
-                                    permissions.set_readonly(readonly);
-                                    Ok(std::fs::set_permissions(entry.path, permissions)?)
+                                    apply_local_readonly(Path::new(&entry.path), readonly)
                                 });
                             }
                         }
@@ -4232,6 +4280,171 @@ impl Manager {
 
 
 
+
+
+
+fn is_cross_device_error(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::CrossesDevices {
+        return true;
+    }
+    #[cfg(unix)]
+    if err.raw_os_error() == Some(libc::EXDEV) {
+        return true;
+    }
+    #[cfg(windows)]
+    if err.raw_os_error() == Some(17) {
+        return true;
+    }
+    false
+}
+
+fn rename_local_noclobber(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::MoveFileW;
+        let wide = |p: &Path| p.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<_>>();
+        if unsafe { MoveFileW(wide(from).as_ptr(), wide(to).as_ptr()) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::{ffi::CString, os::unix::ffi::OsStrExt};
+        let from_c = CString::new(from.as_os_str().as_bytes())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid path"))?;
+        let to_c = CString::new(to.as_os_str().as_bytes())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid path"))?;
+        if unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                from_c.as_ptr(),
+                libc::AT_FDCWD,
+                to_c.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        } != 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        std::fs::rename(from, to)
+    }
+}
+
+fn move_local_entry_inner(
+    from: &Path,
+    to: &Path,
+    overwrite: bool,
+    force_cross_device: bool,
+) -> Result<()> {
+    if from == to {
+        return Ok(());
+    }
+    let src_meta = std::fs::symlink_metadata(from)?;
+    if crate::sftp::local_link(&src_meta) {
+        bail!(crate::file_ops::LocalizedFileError("msg.af6f902e0515b407"));
+    }
+    match std::fs::symlink_metadata(to) {
+        Ok(meta) if crate::sftp::local_link(&meta) => {
+            bail!(crate::tr_format!("msg.02c99a8b76f9b39b", to.display()));
+        }
+        Ok(_) if !overwrite => {
+            bail!(crate::file_ops::LocalizedFileError("msg.b4be0c8928aa4f2f"));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+    let parent = to
+        .parent()
+        .context(crate::file_ops::LocalizedFileError("msg.19d11a1a74494250"))?;
+    let _guards = crate::file_ops::guard_destination(parent)?;
+
+    let rename_result = if force_cross_device {
+        Err(std::io::Error::from(std::io::ErrorKind::CrossesDevices))
+    } else if overwrite {
+        std::fs::rename(from, to)
+    } else {
+        rename_local_noclobber(from, to)
+    };
+    match rename_result {
+        Ok(()) => Ok(()),
+        Err(err) if is_cross_device_error(&err) => {
+            drop(_guards);
+            let cancel = AtomicBool::new(false);
+            crate::file_ops::copy_local_cancellable(from, to, overwrite, true, &cancel)?;
+            crate::file_ops::remove_verified_local(from, to, &cancel)?;
+            Ok(())
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn move_local_entry(from: &Path, to: &Path, overwrite: bool) -> Result<()> {
+    move_local_entry_inner(from, to, overwrite, false)
+}
+
+fn rename_local_entry(source: &Path, destination: &Path) -> Result<()> {
+    if source == destination {
+        return Ok(());
+    }
+    let case_only_same_file = {
+        #[cfg(windows)]
+        {
+            let same_parent = source.parent() == destination.parent();
+            let same_name_ci = source
+                .file_name()
+                .zip(destination.file_name())
+                .is_some_and(|(a, b)| {
+                    let a = a.to_string_lossy();
+                    let b = b.to_string_lossy();
+                    a.eq_ignore_ascii_case(&b) || a.to_lowercase() == b.to_lowercase()
+                });
+            same_parent
+                && same_name_ci
+                && same_file::is_same_file(source, destination).unwrap_or(false)
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    };
+    if !case_only_same_file && std::fs::symlink_metadata(destination).is_ok() {
+        bail!(crate::i18n::text("msg.b4be0c8928aa4f2f"));
+    }
+    std::fs::rename(source, destination)?;
+    Ok(())
+}
+
+fn apply_local_readonly(path: &Path, readonly: bool) -> Result<()> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    if crate::sftp::local_link(&metadata) {
+        bail!(crate::tr_format!("msg.02c99a8b76f9b39b", path.display()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let current = metadata.permissions().mode() & 0o7777;
+        let updated = if readonly {
+            current & !0o222
+        } else {
+            current | 0o200
+        };
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(updated))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let mut permissions = metadata.permissions();
+        permissions.set_readonly(readonly);
+        std::fs::set_permissions(path, permissions)?;
+    }
+    Ok(())
+}
 
 
 

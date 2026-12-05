@@ -20,6 +20,10 @@ use std::{
 const BLOCK: usize = 512;
 const MAX_FILE: u64 = u16::MAX as u64 * BLOCK as u64 - 1;
 const RETRIES: usize = 5;
+const FIRST_BLOCK_RETRIES: usize = 2;
+const MAX_JOBS: usize = 12;
+const MAX_JOBS_PER_IP: usize = 2;
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub struct Server {
     pub address: SocketAddr,
@@ -66,14 +70,13 @@ impl Server {
                     jobs.retain(|_, worker| !worker.is_finished());
                     match socket.recv_from(&mut buffer) {
                         Ok((_, peer)) if jobs.contains_key(&peer) => {}
-                        Ok((size, peer)) if jobs.len() < 12 => {
-                            let request = match parse_request(&buffer[..size]) {
-                                Ok(request) => request,
-                                Err(_) => {
-                                    let _ =
-                                        socket.send_to(&error_packet(4, "Invalid request"), peer);
-                                    continue;
-                                }
+                        Ok((size, peer))
+                            if jobs.len() < MAX_JOBS
+                                && jobs.keys().filter(|addr| addr.ip() == peer.ip()).count()
+                                    < MAX_JOBS_PER_IP =>
+                        {
+                            let Ok(request) = parse_request(&buffer[..size]) else {
+                                continue;
                             };
                             let root = root.clone();
                             let signal = signal.clone();
@@ -87,9 +90,7 @@ impl Server {
                                 jobs.insert(peer, worker);
                             }
                         }
-                        Ok((_, peer)) => {
-                            let _ = socket.send_to(&error_packet(0, "Server busy"), peer);
-                        }
+                        Ok(_) => {}
                         Err(error) if is_recoverable_recv_error(&error) => {}
                         Err(_) => break,
                     }
@@ -212,6 +213,7 @@ fn send_file(socket: &UdpSocket, root: &Dir, path: &Path, stop: &AtomicBool) -> 
     };
     let mut packet = [0; BLOCK + 4];
     packet[..2].copy_from_slice(&3u16.to_be_bytes());
+    let transfer_deadline = Instant::now() + TRANSFER_TIMEOUT;
     for block in 1..=u16::MAX {
         let mut n = 0;
         while n < BLOCK {
@@ -226,7 +228,20 @@ fn send_file(socket: &UdpSocket, root: &Dir, path: &Path, stop: &AtomicBool) -> 
             bail!(crate::i18n::text("msg.17ed628d24521775"));
         }
         packet[2..4].copy_from_slice(&block.to_be_bytes());
-        exchange(socket, &packet[..4 + n], 4, block, stop)?;
+        let retries = if block == 1 {
+            FIRST_BLOCK_RETRIES
+        } else {
+            RETRIES
+        };
+        exchange(
+            socket,
+            &packet[..4 + n],
+            4,
+            block,
+            retries,
+            transfer_deadline,
+            stop,
+        )?;
         if n < BLOCK {
             return Ok(());
         }
@@ -268,10 +283,25 @@ fn receive_file(socket: &UdpSocket, root: &Dir, path: &Path, stop: &AtomicBool) 
             return Ok(());
         }
     };
+    let mut completed_block = None;
     let result = (|| -> Result<()> {
+        let transfer_deadline = Instant::now() + TRANSFER_TIMEOUT;
         for block in 1..=u16::MAX {
             let previous_ack = ack(block - 1);
-            let packet = exchange(socket, &previous_ack, 3, block, stop)?;
+            let retries = if block == 1 {
+                FIRST_BLOCK_RETRIES
+            } else {
+                RETRIES
+            };
+            let packet = exchange(
+                socket,
+                &previous_ack,
+                3,
+                block,
+                retries,
+                transfer_deadline,
+                stop,
+            )?;
             let payload = &packet[4..];
             if block == u16::MAX && payload.len() == BLOCK {
                 socket.send(&error_packet(3, "File too large"))?;
@@ -295,8 +325,7 @@ fn receive_file(socket: &UdpSocket, root: &Dir, path: &Path, stop: &AtomicBool) 
                     let _ = socket.send(&error_packet(code, "Cannot publish file"));
                     return Err(error.into());
                 }
-                socket.send(&ack(block))?;
-                linger(socket, block, stop);
+                completed_block = Some(block);
                 return Ok(());
             }
         }
@@ -304,6 +333,10 @@ fn receive_file(socket: &UdpSocket, root: &Dir, path: &Path, stop: &AtomicBool) 
     })();
     drop(file);
     let _ = root.remove_file(&part);
+    if let (Ok(()), Some(block)) = (&result, completed_block) {
+        socket.send(&ack(block))?;
+        linger(socket, block, stop);
+    }
     result
 }
 
@@ -312,15 +345,17 @@ fn exchange(
     outgoing: &[u8],
     opcode: u16,
     block: u16,
+    retries: usize,
+    transfer_deadline: Instant,
     stop: &AtomicBool,
 ) -> Result<Vec<u8>> {
     let mut packet = [0; BLOCK + 5];
-    for _ in 0..RETRIES {
-        if stop.load(Ordering::Relaxed) {
+    for _ in 0..retries {
+        if stop.load(Ordering::Relaxed) || Instant::now() >= transfer_deadline {
             bail!(crate::i18n::text("msg.9466871b024dd36a"));
         }
         socket.send(outgoing)?;
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = (Instant::now() + Duration::from_secs(1)).min(transfer_deadline);
         while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
             match socket.recv(&mut packet) {
                 Ok(n) => {

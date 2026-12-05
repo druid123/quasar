@@ -788,7 +788,7 @@ impl PasswordState {
         }
         if self.key != key {
             if !self.key.is_empty() {
-                zeroize::Zeroize::zeroize(&mut **password);
+                password.zeroize();
             }
             self.key = key.clone();
             self.requested = false;
@@ -801,7 +801,7 @@ impl PasswordState {
                 && vault.has_key(&key))
         {
             if self.load {
-                zeroize::Zeroize::zeroize(&mut **password);
+                password.zeroize();
             }
             self.load = false;
             self.requested = true;
@@ -831,6 +831,7 @@ impl PasswordState {
         key: String,
         password: &mut zeroize::Zeroizing<String>,
     ) -> bool {
+        use zeroize::Zeroize;
         if !visible {
             self.waiting = false;
             self.save = false;
@@ -854,7 +855,7 @@ impl PasswordState {
         }
         if self.key != key {
             if !self.key.is_empty() {
-                zeroize::Zeroize::zeroize(&mut **password);
+                password.zeroize();
             }
             self.key = key.clone();
             self.requested = false;
@@ -867,7 +868,7 @@ impl PasswordState {
                 && vault.has_key(&key))
         {
             if self.load {
-                zeroize::Zeroize::zeroize(&mut **password);
+                password.zeroize();
             }
             self.load = false;
             self.requested = true;

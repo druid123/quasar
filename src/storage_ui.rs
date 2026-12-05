@@ -26,6 +26,18 @@ impl StorageMessage {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JobKind {
+    Load,
+    SaveLocation,
+    SaveHome,
+}
+
+struct JobResult {
+    kind: JobKind,
+    outcome: Result<(Location, ShellHome), String>,
+}
+
 #[derive(Default)]
 pub struct Settings {
     pub visible: bool,
@@ -37,14 +49,84 @@ pub struct Settings {
     home_saved: ShellHome,
     home_draft: ShellHome,
     home_message: StorageMessage,
-    home_error: String,
+    home_error: StorageMessage,
     migration: MigrationPanel,
-    loading: Option<std::sync::mpsc::Receiver<Result<(u8, Location, ShellHome), String>>>,
+    loading: Option<(JobKind, std::sync::mpsc::Receiver<JobResult>)>,
     attempted: bool,
     qa_migration: bool,
 }
 
 impl Settings {
+    fn poll_loading(&mut self, ctx: Option<&egui::Context>) {
+        let Some((kind, receiver)) = &self.loading else {
+            return;
+        };
+        let kind = *kind;
+        match receiver.try_recv() {
+            Ok(result) => {
+                self.loading = None;
+                match result.outcome {
+                    Ok((location, home)) => match result.kind {
+                        JobKind::Load => {
+                            self.draft = location.clone();
+                            self.saved = Some(location);
+                            self.home_draft = home.clone();
+                            self.home_saved = home;
+                            self.error.clear();
+                            self.home_error.clear();
+                        }
+                        JobKind::SaveLocation => {
+                            self.draft = location.clone();
+                            self.saved = Some(location);
+                            self.error.clear();
+                            self.message = StorageMessage::Phrase("msg.0e90164585c8d696");
+                        }
+                        JobKind::SaveHome => {
+                            self.home_draft = home.clone();
+                            self.home_saved = home;
+                            self.home_error.clear();
+                            self.home_message = StorageMessage::Phrase("msg.26b61c9cb337a406");
+                        }
+                    },
+                    Err(error) => match result.kind {
+                        JobKind::Load => {
+                            self.error = StorageMessage::External(error);
+                        }
+                        JobKind::SaveLocation => {
+                            self.message.clear();
+                            self.error = StorageMessage::External(error);
+                        }
+                        JobKind::SaveHome => {
+                            self.home_message.clear();
+                            self.home_error = StorageMessage::External(error);
+                        }
+                    },
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.loading = None;
+                match kind {
+                    JobKind::Load => {
+                        self.error = StorageMessage::Phrase("msg.26e03e16c5d56366");
+                    }
+                    JobKind::SaveLocation => {
+                        self.message.clear();
+                        self.error = StorageMessage::Phrase("msg.26e03e16c5d56366");
+                    }
+                    JobKind::SaveHome => {
+                        self.home_message.clear();
+                        self.home_error = StorageMessage::Phrase("msg.26e03e16c5d56366");
+                    }
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                if let Some(ctx) = ctx {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                }
+            }
+        }
+    }
+
     
     pub fn show(&mut self, ctx: &egui::Context) {
         if !self.visible {
@@ -53,43 +135,22 @@ impl Settings {
             }
             return;
         }
-        if let Some(receiver) = &self.loading {
-            match receiver.try_recv() {
-                Ok(result) => {
-                    self.loading = None;
-                    match result {
-                        Ok((kind, location, home)) => {
-                            if kind != 2 {
-                                self.draft = location.clone();
-                                self.saved = Some(location);
-                            }
-                            if kind != 1 {
-                                self.home_draft = home.clone();
-                                self.home_saved = home;
-                            }
-                        }
-                        Err(error) => self.error = StorageMessage::External(error),
-                    }
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.loading = None;
-                    self.error = StorageMessage::Phrase("msg.26e03e16c5d56366");
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    ctx.request_repaint_after(std::time::Duration::from_millis(50))
-                }
-            }
-        }
+        self.poll_loading(Some(ctx));
         if !self.attempted {
             self.saved = None;
             self.error.clear();
+            self.home_error.clear();
             self.attempted = true;
             let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-            self.loading = Some(receiver);
+            self.loading = Some((JobKind::Load, receiver));
             std::thread::spawn(move || {
-                let result =
-                    (|| -> anyhow::Result<_> { Ok((0, Location::load()?, ShellHome::load()?)) })();
-                let _ = sender.send(result.map_err(|error| format!("{error:#}")));
+                let outcome =
+                    (|| -> anyhow::Result<_> { Ok((Location::load()?, ShellHome::load()?)) })()
+                        .map_err(|error| format!("{error:#}"));
+                let _ = sender.send(JobResult {
+                    kind: JobKind::Load,
+                    outcome,
+                });
             });
         }
         let mut open = true;
@@ -163,15 +224,17 @@ impl Settings {
                                 let location = self.draft.clone();
                                 let home = self.home_saved.clone();
                                 let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-                                self.loading = Some(receiver);
+                                self.loading = Some((JobKind::SaveLocation, receiver));
                                 std::thread::spawn(move || {
-                                    let result = location
+                                    let outcome = location
                                         .save()
-                                        .map(|()| (1, location, home))
+                                        .map(|()| (location, home))
                                         .map_err(|error| format!("{error:#}"));
-                                    let _ = sender.send(result);
+                                    let _ = sender.send(JobResult {
+                                        kind: JobKind::SaveLocation,
+                                        outcome,
+                                    });
                                 });
-                                self.message = StorageMessage::Phrase("msg.0e90164585c8d696");
                             }
                             if !self.message.is_empty() {
                                 ui.label(self.message.display());
@@ -222,20 +285,22 @@ impl Settings {
                                 let home = self.home_draft.clone();
                                 let location = self.saved.clone().unwrap_or_default();
                                 let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-                                self.loading = Some(receiver);
+                                self.loading = Some((JobKind::SaveHome, receiver));
                                 std::thread::spawn(move || {
-                                    let result = home
+                                    let outcome = home
                                         .save()
-                                        .map(|()| (2, location, home))
+                                        .map(|()| (location, home))
                                         .map_err(|error| format!("{error:#}"));
-                                    let _ = sender.send(result);
+                                    let _ = sender.send(JobResult {
+                                        kind: JobKind::SaveHome,
+                                        outcome,
+                                    });
                                 });
-                                self.home_message = StorageMessage::Phrase("msg.26b61c9cb337a406");
                             }
                             if !self.home_message.is_empty() {
                                 ui.label(self.home_message.display());
                             }
-                            crate::ui_widgets::error_notification(ui, &self.home_error);
+                            crate::ui_widgets::error_notification(ui, self.home_error.display());
                             ui.separator();
                         },
                     );

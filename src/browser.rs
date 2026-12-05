@@ -416,6 +416,7 @@ pub fn run(url: &str) -> Result<()> {
     let toolbar_builder = WebViewBuilder::new()
         .with_html(toolbar_html())
         .with_navigation_handler(|_| false)
+        .with_download_started_handler(allow_download)
         .with_ipc_handler(move |request| {
             if request.body().len() <= MAX_URL + 128 {
                 if let Ok(command) = serde_json::from_str::<Navigation>(request.body()) {
@@ -431,6 +432,7 @@ pub fn run(url: &str) -> Result<()> {
     let builder = WebViewBuilder::new()
         .with_incognito(true)
         .with_navigation_handler(|target| web_url(&target).is_ok())
+        .with_download_started_handler(allow_download)
         .with_on_page_load_handler(move |event, target| {
             let _ = load_events.send_event(BrowserEvent::Loaded(
                 target,
@@ -633,6 +635,10 @@ fn load_saved_placement(path: &std::path::Path) -> Option<crate::ui_dialogs::Sav
 
 
 
+
+fn allow_download(_url: String, _destination: &mut std::path::PathBuf) -> bool {
+    false
+}
 
 pub fn wait_for_cleanup(timeout: std::time::Duration) -> Result<()> {
     runtime::wait_for_cleanup(timeout)

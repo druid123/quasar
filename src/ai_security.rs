@@ -906,7 +906,7 @@ pub fn classify_command(command: &str, auto: bool) -> Decision {
     let compact = Zeroizing::new(
         lower
             .chars()
-            .filter(|character| !matches!(character, '\'' | '"' | '`'))
+            .filter(|character| !matches!(character, '\'' | '"' | '`' | '^'))
             .map(|character| if character == '\\' { '/' } else { character })
             .collect::<String>(),
     );
@@ -972,13 +972,115 @@ pub fn classify_command(command: &str, auto: bool) -> Decision {
         return reject(crate::i18n::text("msg.fe7123b8323a21da"));
     }
     let split = |character: char| {
-        character.is_whitespace() || matches!(character, ';' | '&' | '|' | '(' | ')')
+        character.is_whitespace()
+            || matches!(character, ';' | '&' | '|' | '(' | ')' | '<' | '>' | '\t')
     };
     let words: Vec<_> = posix
         .split(split)
         .chain(compact.split(split))
         .filter(|word| !word.is_empty())
         .collect();
+    let has_glob_or_brace =
+        |token: &str| token.contains(['*', '?', '[', ']', '{', '}']);
+    let has_sensitive_glob_prefix = |token: &str| {
+        has_glob_or_brace(token)
+            && [
+                "/.s",
+                "/etc/",
+                "/proc/",
+                "/.aws",
+                "/.kube",
+                "/.gnupg",
+                "/.azure",
+                "/.config/",
+                "/.docker/",
+            ]
+            .iter()
+            .any(|prefix| token.contains(prefix))
+    };
+    let segment_split = |character: char| matches!(character, ';' | '&' | '|' | '(' | ')');
+    let mut ps_env_flag = false;
+    let mut base64_decode = false;
+    let mut obfuscated_exec = false;
+    for view in [lower.as_str(), posix.as_str(), compact.as_str()] {
+        for segment in view.split(segment_split) {
+            let tokens: Vec<_> = segment
+                .split(|character: char| {
+                    character.is_whitespace() || matches!(character, '<' | '>' | '\t')
+                })
+                .filter(|token| !token.is_empty())
+                .collect();
+            let mut idx = 0;
+            while idx < tokens.len() {
+                let token = tokens[idx];
+                if token.contains('=') && !token.starts_with('-') && !token.contains('/') {
+                    idx += 1;
+                    continue;
+                }
+                if token.contains('^') || has_glob_or_brace(token) {
+                    obfuscated_exec = true;
+                }
+                let base = token
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(token)
+                    .trim_end_matches(".exe");
+                if matches!(
+                    base,
+                    "sudo" | "env" | "command" | "exec" | "nohup" | "time" | "nice"
+                ) {
+                    for next in &tokens[idx + 1..] {
+                        if next.starts_with('-')
+                            || (next.contains('=') && !next.contains('/'))
+                        {
+                            continue;
+                        }
+                        if next.contains('^') || has_glob_or_brace(next) {
+                            obfuscated_exec = true;
+                        }
+                        break;
+                    }
+                }
+                break;
+            }
+            if let Some(pos) = tokens
+                .iter()
+                .position(|token| token.rsplit('/').next() == Some("ps"))
+            {
+                if tokens[pos + 1..].iter().any(|arg| {
+                    !arg.starts_with('-')
+                        && !arg.is_empty()
+                        && arg.bytes().all(|b| b.is_ascii_alphabetic())
+                        && arg.contains('e')
+                }) {
+                    ps_env_flag = true;
+                }
+            }
+            if let Some(pos) = tokens.iter().position(|token| {
+                token
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(token)
+                    .trim_end_matches(".exe")
+                    == "base64"
+            }) {
+                if tokens[pos + 1..].iter().any(|arg| {
+                    *arg == "--decode"
+                        || arg.starts_with("--decode=")
+                        || (arg.starts_with('-')
+                            && !arg.starts_with("--")
+                            && arg.len() > 1
+                            && arg[1..].bytes().all(|b| b.is_ascii_alphabetic())
+                            && arg[1..].contains('d'))
+                }) {
+                    base64_decode = true;
+                }
+            }
+        }
+    }
+    if obfuscated_exec || words.iter().any(|word| has_sensitive_glob_prefix(word)) {
+        return reject(crate::i18n::text("msg.8fb62517606f25f1"));
+    }
     if words.iter().any(|word| {
         matches!(
             word.rsplit('/').next().unwrap_or(word),
@@ -996,14 +1098,13 @@ pub fn classify_command(command: &str, auto: bool) -> Decision {
                 | "dump-keychain"
                 | "--show-secrets"
         )
-    }) || words.windows(2).any(|pair| {
-        pair[0].rsplit('/').next() == Some("ps")
-            && !pair[1].starts_with('-')
-            && pair[1].bytes().all(|b| b.is_ascii_alphabetic())
-            && pair[1].contains('e')
-    }) || words.windows(3).any(|pair| {
-        pair[0].rsplit('/').next() == Some("kubectl") && pair[1] == "config" && pair[2] == "view"
-    }) || compact.contains("extraheader")
+    }) || ps_env_flag
+        || words.windows(3).any(|pair| {
+            pair[0].rsplit('/').next() == Some("kubectl")
+                && pair[1] == "config"
+                && pair[2] == "view"
+        })
+        || compact.contains("extraheader")
     {
         return reject(crate::i18n::text("msg.9534568c55e19bce"));
     }
@@ -1073,9 +1174,12 @@ pub fn classify_command(command: &str, auto: bool) -> Decision {
                 .unwrap_or(word)
                 .trim_end_matches(".exe")
                 == "certutil"
-        }) && words
-            .iter()
-            .any(|word| matches!(*word, "-decode" | "-encode" | "-decodehex")))
+        }) && words.iter().any(|word| {
+            matches!(
+                word.strip_prefix('-').or_else(|| word.strip_prefix('/')),
+                Some("decode" | "encode" | "decodehex" | "encodehex")
+            )
+        }))
     {
         return reject(crate::i18n::text("msg.e926e46684de9502"));
     }
@@ -1100,7 +1204,8 @@ pub fn classify_command(command: &str, auto: bool) -> Decision {
     {
         return reject(crate::i18n::text("msg.e926e46684de9502"));
     }
-    if [
+    if base64_decode
+        || [
         "eval ",
         "frombase64string",
         "base64 -d",
